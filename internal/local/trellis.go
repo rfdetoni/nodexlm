@@ -56,7 +56,7 @@ func EnsureTrellisPLE(ctx context.Context, model string, meta GGUFInfo, progress
 		if err := verifyCachedTrellisPLE(ctx, path); err != nil {
 			return "", err
 		}
-		return TrellisPLE(model, meta)
+		return publishVerifiedTrellisPLE(ctx, model, meta)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
@@ -73,7 +73,7 @@ func EnsureTrellisPLE(ctx context.Context, model string, meta GGUFInfo, progress
 		if err := verifyCachedTrellisPLE(ctx, path); err != nil {
 			return "", err
 		}
-		return TrellisPLE(model, meta)
+		return publishVerifiedTrellisPLE(ctx, model, meta)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
@@ -101,7 +101,22 @@ func EnsureTrellisPLE(ctx context.Context, model string, meta GGUFInfo, progress
 	if err := os.Rename(stage, path); err != nil {
 		return "", err
 	}
-	return TrellisPLE(model, meta)
+	return publishVerifiedTrellisPLE(ctx, model, meta)
+}
+
+// Register a reviewed PLE dependency for the existing optional authenticated
+// content cache. Tensor-RPC still reads this file on the Host; registration
+// alone never initiates a transfer or copies it into a Guest's model library.
+func publishVerifiedTrellisPLE(ctx context.Context, model string, meta GGUFInfo) (string, error) {
+	path, err := TrellisPLE(model, meta)
+	if err != nil {
+		return "", err
+	}
+	trellisPLEVerified.mu.Lock()
+	verified := trellisPLEVerified.info
+	trellisPLEVerified.mu.Unlock()
+	safedownload.RememberVerifiedGGUF(safedownload.WithContentCache(ctx, filepath.Dir(path)), path, flashNextPLESHA256, verified)
+	return path, nil
 }
 
 // Cache one verified file identity per process. A rename preserves the

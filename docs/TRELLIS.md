@@ -72,3 +72,13 @@ The pinned fork's qwen4exp model uses Host-side row gathering (qwen4exp_ple_gath
 ### Experimental heterogeneous GPU Guests
 
 The released Host may opt into GPU candidates by setting both NODEXLM_EXPERIMENTAL_TRELLIS_RPC=1 and NODEXLM_EXPERIMENTAL_TRELLIS_GPU=1. The GPU authorization is part of the signed runtime policy, not a Guest-supplied setting. Desktop Guests select their native CUDA, Vulkan or Metal backend based on existing hardware discovery, provision the pinned fork in a backend-specific cache, and run the six-format graph smoke test against each proposed native device before advertising it. Compilation failure, missing usable GPU devices, numerical disagreement, or test timeout falls back to the Trellis CPU worker. The Host validates native wire ABI, device count, GPU budget and quantized transfers before loading. The Host's own distributed runtime remains CPU; physical GPU performance and full-model correctness are not yet certified. Android/iOS continue to use the stock runtime.
+
+## Optional verified PLE content cache
+
+When NODEXLM_MODEL_P2P=1 or NODEXLM_MODEL_DEDUP=1, a locally verified, published
+PLE GGUF is indexed by its reviewed SHA-256 in the existing content cache.
+Its verified file identity is reused across the staging rename; no additional
+54 GB copy or second complete hash scan is required for registration. The
+existing cache authorization and digest verification still apply to consumers.
+Tensor-RPC does not automatically transfer the PLE table. Automatic dependency
+acquisition by a whole-model remote worker remains a separate requirement.

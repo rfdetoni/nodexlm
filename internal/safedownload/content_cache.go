@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 type cacheDirectoryKey struct{}
@@ -58,13 +59,36 @@ func RememberPublished(ctx context.Context, stage, published string) {
 	if json.Unmarshal(raw, &meta) != nil {
 		return
 	}
-	index := cacheIndex(ctx, meta.SHA256, true)
-	root, _ := ctx.Value(cacheDirectoryKey{}).(string)
-	if index == "" || filepath.Dir(published) != root {
-		return
-	}
 	info, err := os.Lstat(published)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != meta.Total {
+		return
+	}
+	RememberVerifiedGGUF(ctx, published, meta.SHA256, info)
+}
+
+// RememberVerifiedGGUF indexes an already verified immutable GGUF, including
+// a pinned dependency that did not obtain its digest from HTTP metadata.
+// The caller MUST have checked digest against the supplied file identity;
+// this is not a verification API. No file is copied or rehashed here.
+func RememberVerifiedGGUF(ctx context.Context, published, digest string, verified os.FileInfo) {
+	if ctx.Err() != nil || verified == nil || !verified.Mode().IsRegular() || verified.Size() < 8 || verified.Size() > 150<<30 {
+		return
+	}
+	root, _ := ctx.Value(cacheDirectoryKey{}).(string)
+	published, err := filepath.Abs(published)
+	if err != nil || filepath.Dir(published) != root || !strings.EqualFold(filepath.Ext(published), ".gguf") {
+		return
+	}
+	matches := func(info os.FileInfo) bool {
+		return info != nil && info.Mode().IsRegular() && os.SameFile(verified, info) &&
+			verified.Size() == info.Size() && verified.ModTime().Equal(info.ModTime())
+	}
+	info, err := os.Lstat(published)
+	if err != nil || !matches(info) {
+		return
+	}
+	index := cacheIndex(ctx, digest, true)
+	if index == "" {
 		return
 	}
 	temp, err := os.CreateTemp(filepath.Dir(index), ".entry-*")
@@ -74,12 +98,15 @@ func RememberPublished(ctx context.Context, stage, published string) {
 	defer os.Remove(temp.Name())
 	_, err = temp.WriteString(filepath.Base(published))
 	closeErr := temp.Close()
-	if err == nil && closeErr == nil {
-		if os.Rename(temp.Name(), index) == nil {
-			// Fetch has already validated these published bytes; cache their
-			// stable identity to avoid a second complete local disk read.
-			rememberVerified(published, meta.SHA256, info)
-		}
+	if err != nil || closeErr != nil || ctx.Err() != nil {
+		return
+	}
+	latest, err := os.Lstat(published)
+	if err != nil || !matches(latest) {
+		return
+	}
+	if os.Rename(temp.Name(), index) == nil {
+		rememberVerified(published, digest, latest)
 	}
 }
 

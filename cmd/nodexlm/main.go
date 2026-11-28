@@ -340,7 +340,7 @@ func serve(args []string) error {
 				}
 				// Release builds require an exact native ABI advertisement.
 				// The actual native HELLO remains mandatory before transfer.
-				if protocol.ComputeAdmissionReason(profile) != "" {
+				if profile.UnavailableReason != "" || protocol.ComputeAdmissionReason(profile) != "" {
 					continue
 				}
 				if trellis {

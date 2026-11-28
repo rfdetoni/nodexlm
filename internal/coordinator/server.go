@@ -38,6 +38,7 @@ const (
 
 type nodeState struct {
 	device       protocol.Device
+	admission    protocol.ComputeAdmission
 	credential   [32]byte
 	signal       chan struct{}
 	active       string
@@ -336,6 +337,7 @@ func (s *Server) register(w http.ResponseWriter, d protocol.Device) {
 	d.Busy = false
 	s.mu.Lock()
 	s.nodes[id] = &nodeState{device: d, credential: sha256.Sum256([]byte(secret)), signal: make(chan struct{}, 1)}
+	s.nodes[id].admission.Observe(d, d.LastSeen)
 	if len(d.DecisionModels) > 0 {
 		s.nodes[id].decisionSeen = time.Now()
 	}
@@ -414,6 +416,7 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 	}
 	deadline := time.NewTimer(leaseWait)
 	defer deadline.Stop()
+	observed := false
 	for {
 		s.mu.Lock()
 		if s.nodes[id] != n {
@@ -426,77 +429,90 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusConflict, "coordinator fenced at newer epoch")
 			return
 		}
-		n.device.LastSeen = time.Now()
-		n.device.BuildCommit, n.device.AppVersion = req.BuildCommit, req.AppVersion
+		if !observed {
+			n.device.LastSeen = time.Now()
+			n.device.BuildCommit, n.device.AppVersion = req.BuildCommit, req.AppVersion
+		}
 		directive := s.updateDirective(req.BuildCommit)
 		if directive.UpdateRequired {
-			n.device.Status = "updating"
-			n.device.UnavailableReason = "build_mismatch"
+			if !observed {
+				n.device.Status = "updating"
+				n.device.UnavailableReason = "build_mismatch"
+			}
 			s.mu.Unlock()
 			respond(w, 200, directive)
 			return
 		}
-		n.device.Status = "online"
-		n.device.UnavailableReason = ""
-		n.device.Models = append([]string(nil), req.Models...)
-		n.device.DecisionModels = append([]string(nil), req.DecisionModels...)
-		if len(req.DecisionModels) > 0 {
-			n.decisionSeen = time.Now()
-		} else {
-			n.decisionSeen = time.Time{}
-		}
-		// Lease updates are partial and may come from older Guest clients.
-		// Keep the most recent measured values when the lease omits them.
-		if req.CPUUsagePercent != nil {
-			n.device.CPUUsagePercent = req.CPUUsagePercent
-		}
-		if req.RAMUsedBytes != nil {
-			n.device.RAMUsedBytes = req.RAMUsedBytes
-		}
-		if req.RAMBytes > 0 && req.RAMBytes < 1<<50 && req.AvailableRAMBytes <= req.RAMBytes {
-			n.device.RAMBytes = req.RAMBytes
-			n.device.AvailableRAMBytes = req.AvailableRAMBytes
-			n.device.MaxContributionBytes = req.MaxContributionBytes
-			n.device.MemoryReserveBytes = req.MemoryReserveBytes
-		}
-		if req.BatteryPercent != nil {
-			n.device.BatteryPercent = req.BatteryPercent
-		}
-		if req.Charging != nil {
-			n.device.Charging = req.Charging
-		}
-		if req.ThermalStatus != nil {
-			n.device.ThermalStatus = req.ThermalStatus
-		}
-		if req.ThermalHeadroom != nil {
-			n.device.ThermalHeadroom = req.ThermalHeadroom
-		}
-		if req.GPUs != nil {
-			valid := true
-			for _, gpu := range req.GPUs {
-				if gpu.VRAMBytes > 1<<50 || gpu.FreeVRAMBytes > gpu.VRAMBytes || len(gpu.Name) > 128 ||
-					!validUsage(gpu.UsagePercent) || (gpu.VRAMUsedBytes != nil && *gpu.VRAMUsedBytes > gpu.VRAMBytes) {
-					valid = false
-					break
+		// A long-poll wakeup is not a fresh telemetry report. Do not replay
+		// stale resource data over a newer authenticated heartbeat.
+		if !observed {
+			// A partial lease cannot revoke the Guest's own drain announcement.
+			if n.device.Status != "draining" {
+				n.device.Status = "online"
+				n.device.UnavailableReason = ""
+			}
+			n.device.Models = append([]string(nil), req.Models...)
+			n.device.DecisionModels = append([]string(nil), req.DecisionModels...)
+			if len(req.DecisionModels) > 0 {
+				n.decisionSeen = time.Now()
+			} else {
+				n.decisionSeen = time.Time{}
+			}
+			// Lease updates are partial and may come from older Guest clients.
+			// Keep the most recent measured values when the lease omits them.
+			if req.CPUUsagePercent != nil {
+				n.device.CPUUsagePercent = req.CPUUsagePercent
+			}
+			if req.RAMUsedBytes != nil {
+				n.device.RAMUsedBytes = req.RAMUsedBytes
+			}
+			if req.RAMBytes > 0 && req.RAMBytes < 1<<50 && req.AvailableRAMBytes <= req.RAMBytes {
+				n.device.RAMBytes = req.RAMBytes
+				n.device.AvailableRAMBytes = req.AvailableRAMBytes
+				n.device.MaxContributionBytes = req.MaxContributionBytes
+				n.device.MemoryReserveBytes = req.MemoryReserveBytes
+			}
+			if req.BatteryPercent != nil {
+				n.device.BatteryPercent = req.BatteryPercent
+			}
+			if req.Charging != nil {
+				n.device.Charging = req.Charging
+			}
+			if req.ThermalStatus != nil {
+				n.device.ThermalStatus = req.ThermalStatus
+			}
+			if req.ThermalHeadroom != nil {
+				n.device.ThermalHeadroom = req.ThermalHeadroom
+			}
+			if req.GPUs != nil {
+				valid := true
+				for _, gpu := range req.GPUs {
+					if gpu.VRAMBytes > 1<<50 || gpu.FreeVRAMBytes > gpu.VRAMBytes || len(gpu.Name) > 128 ||
+						!validUsage(gpu.UsagePercent) || (gpu.VRAMUsedBytes != nil && *gpu.VRAMUsedBytes > gpu.VRAMBytes) {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					n.device.GPUs = append([]protocol.GPUDevice(nil), req.GPUs...)
 				}
 			}
-			if valid {
-				n.device.GPUs = append([]protocol.GPUDevice(nil), req.GPUs...)
+			if req.Runtime.Engine != "" {
+				n.device.Runtime.Installed = req.Runtime.Installed
+				n.device.Runtime.Engine = req.Runtime.Engine
+				n.device.Runtime.Version = req.Runtime.Version
+				n.device.Runtime.RPCSourceCommit = req.Runtime.RPCSourceCommit
+				n.device.Runtime.RPCProtocolMajor = req.Runtime.RPCProtocolMajor
+				n.device.Runtime.RPCProtocolMinor = req.Runtime.RPCProtocolMinor
+				n.device.Runtime.RPCProtocolPatch = req.Runtime.RPCProtocolPatch
+				n.device.Runtime.Benchmark = req.Runtime.Benchmark
+				n.device.Runtime.RPCDevices = append([]string(nil), req.Runtime.RPCDevices...)
+				// RPC readiness is set exclusively by the authenticated tunnel.
 			}
+			n.admission.Observe(req, n.device.LastSeen)
+			observed = true
 		}
-		if req.Runtime.Engine != "" {
-			n.device.Runtime.Installed = req.Runtime.Installed
-			n.device.Runtime.Engine = req.Runtime.Engine
-			n.device.Runtime.Version = req.Runtime.Version
-			n.device.Runtime.RPCSourceCommit = req.Runtime.RPCSourceCommit
-			n.device.Runtime.RPCProtocolMajor = req.Runtime.RPCProtocolMajor
-			n.device.Runtime.RPCProtocolMinor = req.Runtime.RPCProtocolMinor
-			n.device.Runtime.RPCProtocolPatch = req.Runtime.RPCProtocolPatch
-			n.device.Runtime.Benchmark = req.Runtime.Benchmark
-			n.device.Runtime.RPCDevices = append([]string(nil), req.Runtime.RPCDevices...)
-			// RPC readiness is set exclusively by the authenticated tunnel.
-		}
-		if n.active == "" && !s.draining && !s.fenced && protocol.ComputeAdmissionReason(n.device) == "" {
+		if n.active == "" && n.device.Status == "online" && !s.draining && !s.fenced && n.admission.Reason(n.device) == "" {
 			for i, jid := range s.queue {
 				j := s.jobs[jid]
 				if j == nil || j.Status != "queued" {
@@ -628,7 +644,7 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		_, d.Runtime.RPCReady = ready[d.ID]
 		if d.Status == "online" {
-			if reason := protocol.ComputeAdmissionReason(d); reason != "" {
+			if reason := n.admission.Reason(d); reason != "" {
 				d.UnavailableReason = reason
 				d.Runtime.RPCReady = false
 			}
@@ -830,7 +846,7 @@ func (s *Server) rpcTunnel(w http.ResponseWriter, r *http.Request) {
 	n.device.LastSeen = time.Now()
 	n.device.Status = "online"
 	s.rpcHub.ServeRuntimeTunnel(w, r, id, trellis)
-	if s.rpcMicrobench != nil {
+	if s.rpcMicrobench != nil && n.admission.Reason(n.device) == "" {
 		go s.rpcMicrobench(id)
 	}
 }
@@ -891,7 +907,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		// Never reuse an idle tunnel from an earlier native ABI.
 		s.rpcHub.Remove(id)
 	}
+	n.admission.Observe(profile, profile.LastSeen)
 	n.device = profile
+	admissionBlocked := n.admission.Reason(profile) != ""
 	authInfo := s.authoritySnapshotLocked()
 	runtimePolicy := s.runtimePolicyLocked(id)
 	start, drain := s.rpcMicrobench, s.rpcDrain
@@ -906,9 +924,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Nodex-RPC-Jitter", fmt.Sprintf("%.2f", measurement.RTTSpreadMS))
 		w.Header().Set("X-Nodex-RPC-Measured", measurement.MeasuredAt.UTC().Format(time.RFC3339Nano))
 	}
-	if (profile.Status == "draining" || directive.UpdateRequired) && drain != nil {
+	if (profile.Status == "draining" || directive.UpdateRequired || admissionBlocked) && drain != nil {
 		drain(id)
-	} else if start != nil && !directive.UpdateRequired {
+	} else if start != nil && profile.Status == "online" && !directive.UpdateRequired && !admissionBlocked {
 		go start(id)
 	}
 	respond(w, 200, map[string]any{
@@ -946,7 +964,7 @@ func (s *Server) DevicesSnapshot() []protocol.Device {
 		}
 		_, d.Runtime.RPCReady = ready[d.ID]
 		if d.Status == "online" {
-			if reason := protocol.ComputeAdmissionReason(d); reason != "" {
+			if reason := n.admission.Reason(d); reason != "" {
 				d.UnavailableReason = reason
 				d.Runtime.RPCReady = false
 			}

@@ -75,7 +75,7 @@ func (s *Server) SetTrellisRPC(enabled bool) int {
 			s.rpcHub.Remove(id)
 		}
 		if (enabled || cap.RPCSourceCommit == llamaruntime.TrellisSourceCommit) && n.device.BuildCommit == s.buildCommit && n.device.Status == "online" &&
-			time.Since(n.device.LastSeen) < 65*time.Second && protocol.ComputeAdmissionReason(n.device) == "" {
+			time.Since(n.device.LastSeen) < 65*time.Second && n.admission.Reason(n.device) == "" {
 			count++
 		}
 	}

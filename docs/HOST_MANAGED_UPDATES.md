@@ -39,3 +39,16 @@ are serialized with an advisory lock, and invalid caches are moved to a retained
 not changed. A local manifest detects corruption, not a privileged attacker able
 to replace the manifest as well as the executables. Full verification on reuse
 may add disk I/O; identity-based process caching is a subsequent optimization.
+
+## Admission cooldown for new work
+
+The Host applies the same admission state to RPC placement, whole-model leases
+and decision worker routing. A thermal status >= 3 or discharging battery <= 15%
+blocks new work. Recovery requires 30 seconds of fresh safe reports: thermal
+status <= 1 and, for a battery limit, confirmed charging or battery >= 20%.
+Missing reports or a gap of 65 seconds restart the cooldown but do not clear a
+previously blocked limit. Initially unknown telemetry remains unknown. Existing
+active jobs are not cancelled by this Host policy; the Guest's own thermal and
+energy safety policy remains authoritative. A partial long-poll lease never
+replays stale telemetry or revokes a Guest's explicit draining heartbeat.
+This state is per node and per Host process, not a persisted hardware guarantee.

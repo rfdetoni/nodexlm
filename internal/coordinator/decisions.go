@@ -53,7 +53,8 @@ func (s *Server) DecisionWorkers() []DecisionWorker {
 	workers := make([]DecisionWorker, 0)
 	for id, n := range s.nodes {
 		if n.device.Status != "online" || now.Sub(n.device.LastSeen) >= heartbeatGrace ||
-			n.decisionSeen.IsZero() || now.Sub(n.decisionSeen) >= heartbeatGrace {
+			n.decisionSeen.IsZero() || now.Sub(n.decisionSeen) >= heartbeatGrace ||
+			n.admission.Reason(n.device) != "" {
 			continue
 		}
 		p50, p95 := decisionPercentiles(s.decisionTimings[id])
@@ -158,7 +159,7 @@ func (s *Server) decisionCandidatesLocked(model string) []decisionChoice {
 	for id, n := range s.nodes {
 		if n.device.Status != "online" || now.Sub(n.device.LastSeen) >= heartbeatGrace ||
 			n.decisionSeen.IsZero() || now.Sub(n.decisionSeen) >= heartbeatGrace ||
-			(n.device.ThermalStatus != nil && *n.device.ThermalStatus >= 5) {
+			n.admission.Reason(n.device) != "" {
 			continue
 		}
 		if !modelAvailable(n.device.DecisionModels, model) {
