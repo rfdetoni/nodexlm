@@ -153,7 +153,7 @@ func TestMistralRSDefaultRequestsPinnedProvisioning(t *testing.T) {
 }
 
 func TestOptionalManagedBackendRejectsRPCAndGPU(t *testing.T) {
-	for _, id := range []string{BackendLlamafile, BackendKoboldCPP} {
+	for _, id := range []string{BackendLlamafile, BackendKoboldCPP, BackendIK} {
 		m := &Managed{Backend: id, ModelPath: "/tmp/model.gguf", Alias: "demo"}
 		spec, err := m.backendLaunch(12345, 2048, 2, "auto", GGUFInfo{})
 		if err != nil || spec.APIKey == "" || spec.Binary != "" ||

@@ -1086,7 +1086,7 @@ func localChat(args []string) error {
 		}
 	case local.BackendMistralRS:
 		resolved = *mistralBin
-	case local.BackendLlamafile, local.BackendKoboldCPP:
+	case local.BackendLlamafile, local.BackendKoboldCPP, local.BackendIK:
 		// The managed launcher provisions the exact reviewed binary.
 		resolved = ""
 	default:

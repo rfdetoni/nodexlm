@@ -252,7 +252,7 @@ func (m *Managed) ensure(ctx context.Context) error {
 		return err
 	}
 	port := bind.Addr().(*net.TCPAddr).Port
-	_ = bind.Close()
+	defer bind.Close()
 	threads, err := smolmax.Threads(m.Threads, os.Getenv("NODEXLM_SMOLMAX_THREADS"))
 	if err != nil {
 		return err
@@ -279,12 +279,26 @@ func (m *Managed) ensure(ctx context.Context) error {
 			launch.Args = append(launch.Args, "--cpu")
 		}
 	}
-	if (m.Backend == BackendLlamafile || m.Backend == BackendKoboldCPP) && launch.Binary == "" {
+	if IsOptionalCPUBackend(m.Backend) && launch.Binary == "" {
 		launch.Binary, err = llamaruntime.EnsureOptionalRuntime(ctx, config.DefaultDir(), m.Backend)
 		if err != nil {
 			return fmt.Errorf("%s automatic installation failed: %w", m.Backend, err)
 		}
 	}
+	if m.Backend == BackendIK {
+		keyFile, err := os.CreateTemp("", "nodexlm-ik-key-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(keyFile.Name())
+		_, writeErr := keyFile.WriteString(launch.APIKey + "\n")
+		if err := errors.Join(writeErr, keyFile.Close()); err != nil {
+			return err
+		}
+		launch.Args = append(launch.Args, "--api-key-file", keyFile.Name())
+	}
+	// Keep the loopback port reserved during long provisioning. Release
+	// only immediately before the native process needs to bind it.
 	cmd := exec.Command(launch.Binary, launch.Args...)
 	// Bundled llama.cpp binaries load libggml.so from their own directory.
 	// Without this, startup may fail even when the --help RPC probe passed.
@@ -313,7 +327,7 @@ func (m *Managed) ensure(ctx context.Context) error {
 		if mode := os.Getenv("NODEXLM_SMOLMAX_MODE"); mode != "" && mode != "off" {
 			return errors.New("smolmax requires the llama.cpp backend")
 		}
-		cmd.Env = append(os.Environ(), launch.Env...)
+		cmd.Env = append(llamaruntime.NativeEnvironment(launch.Binary), launch.Env...)
 	}
 	process.KillWithParent(cmd)
 	// llama.cpp versions and GPU backends may log startup information to
@@ -327,6 +341,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 	if EffectiveBackend(m.Backend) == BackendLlama && os.Getenv("NODEXLM_NATIVE_TOKEN_TRACE") == "1" {
 		trace = &nativeTrace{}
 		cmd.Stderr = io.MultiWriter(cmd.Stderr, trace)
+	}
+	if err := bind.Close(); err != nil {
+		return err
 	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to launch %s: %w", EffectiveBackend(m.Backend), err)

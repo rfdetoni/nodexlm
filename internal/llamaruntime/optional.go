@@ -104,6 +104,9 @@ func openVINOPlatform(raw string) string {
 }
 
 func OptionalRuntimeAvailable(id string) bool {
+	if _, ok := pythonRuntimeArtifact(id, runtime.GOOS, runtime.GOARCH); ok {
+		return true
+	}
 	if id == "ik_llama.cpp" {
 		return ikPlatform(runtime.GOOS, runtime.GOARCH)
 	}
@@ -114,6 +117,9 @@ func OptionalRuntimeAvailable(id string) bool {
 // EnsureOptionalRuntime installs into a private, per-platform sealed cache.
 // The exact published digest is checked before extraction or execution.
 func EnsureOptionalRuntime(ctx context.Context, home, id string) (string, error) {
+	if id == "mlx-lm" || id == "vllm" {
+		return EnsurePythonRuntime(ctx, home, id)
+	}
 	if id == "ik_llama.cpp" {
 		return EnsureIK(ctx, home)
 	}

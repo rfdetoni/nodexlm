@@ -321,7 +321,7 @@ func (m *Manager) validate(s Settings) error {
 	if local.ManagedWholeModelBackend(backend) && (s.Distributed || s.RPCNativeScheduler) {
 		return errors.New("whole-model backend cannot distribute GGUF over NodexLM RPC Guests; select llama.cpp for tensor RPC")
 	}
-	if backend == local.BackendLlamafile || backend == local.BackendKoboldCPP {
+	if local.IsOptionalCPUBackend(backend) {
 		if !llamaruntime.OptionalRuntimeAvailable(backend) {
 			return errors.New("no pinned runtime artifact for this platform")
 		}

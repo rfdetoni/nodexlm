@@ -25,6 +25,7 @@ const (
 	BackendMistralRS = "mistralrs"
 	BackendLlamafile = "llamafile"
 	BackendKoboldCPP = "koboldcpp"
+	BackendIK        = "ik_llama.cpp"
 )
 
 func EffectiveBackend(name string) string {
@@ -36,7 +37,11 @@ func EffectiveBackend(name string) string {
 
 // ManagedWholeModelBackend identifies adapters with no shared tensor ABI.
 func ManagedWholeModelBackend(name string) bool {
-	return name == BackendMistralRS || name == BackendLlamafile || name == BackendKoboldCPP
+	return name == BackendMistralRS || IsOptionalCPUBackend(name)
+}
+
+func IsOptionalCPUBackend(name string) bool {
+	return name == BackendLlamafile || name == BackendKoboldCPP || name == BackendIK
 }
 
 type backendLaunchSpec struct {
@@ -121,7 +126,7 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 		}
 		return backendLaunchSpec{Binary: m.Binary, Args: args, Env: []string{"LLAMA_API_KEY=" + key},
 			APIKey: key, ReadyPath: "/health", Timeout: timeout}, nil
-	case BackendLlamafile, BackendKoboldCPP:
+	case BackendLlamafile, BackendKoboldCPP, BackendIK:
 		return m.optionalBackendLaunch(port, nctx, threads, gpu, meta)
 	case BackendMistralRS:
 		if m.VisionProjectorPath != "" {
@@ -252,6 +257,11 @@ func (m *Managed) optionalBackendLaunch(port, nctx, threads int, gpu string, met
 			"--alias", m.Alias, "--ctx-size", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads),
 			"--gpu-layers", "0", "--no-webui", "--no-agent", "--no-webui-mcp-proxy"}
 		spec.Env = []string{"LLAMA_API_KEY=" + key}
+		spec.ReadyPath = "/health"
+	case BackendIK:
+		spec.Args = []string{"--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,
+			"--ctx-size", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads), "--n-gpu-layers", "0", "--alias", m.Alias}
+		// This fork accepts --api-key-file, not the stock environment key.
 		spec.ReadyPath = "/health"
 	case BackendKoboldCPP:
 		spec.Args = []string{"--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,

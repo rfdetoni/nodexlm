@@ -20,6 +20,10 @@ const maxRuntimeManifest = 1 << 20
 // verified or a pinned source build completed. This detects local corruption,
 // not an attacker who can replace both the files and the local manifest.
 func runtimeTreeDigests(root string) (map[string]string, error) {
+	return runtimeTreeDigestsBounded(root, 4096)
+}
+
+func runtimeTreeDigestsBounded(root string, maxFiles int) (map[string]string, error) {
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() {
 		return nil, errors.New("runtime cache must be a real directory")
@@ -51,7 +55,7 @@ func runtimeTreeDigests(root string) (map[string]string, error) {
 			}
 			return nil
 		}
-		if len(out) >= 4096 {
+		if len(out) >= maxFiles {
 			return errors.New("runtime inventory exceeds file limit")
 		}
 		if entry.IsDir() {
@@ -117,7 +121,11 @@ func runtimeFileDigest(path string) (string, error) {
 }
 
 func sealRuntimeCache(root string) error {
-	digests, err := runtimeTreeDigests(root)
+	return sealRuntimeCacheBounded(root, 4096, maxRuntimeManifest)
+}
+
+func sealRuntimeCacheBounded(root string, maxFiles, maxManifest int) error {
+	digests, err := runtimeTreeDigestsBounded(root, maxFiles)
 	if err != nil {
 		return err
 	}
@@ -125,7 +133,7 @@ func sealRuntimeCache(root string) error {
 		return errors.New("empty runtime inventory")
 	}
 	raw, err := json.Marshal(digests)
-	if err != nil || len(raw) > maxRuntimeManifest {
+	if err != nil || len(raw) > maxManifest {
 		return errors.New("runtime integrity manifest exceeds limit")
 	}
 	f, err := os.OpenFile(filepath.Join(root, runtimeIntegrityManifest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -137,6 +145,10 @@ func sealRuntimeCache(root string) error {
 }
 
 func verifyRuntimeCache(root string) error {
+	return verifyRuntimeCacheBounded(root, 4096, maxRuntimeManifest)
+}
+
+func verifyRuntimeCacheBounded(root string, maxFiles, maxManifest int) error {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return err
@@ -146,22 +158,22 @@ func verifyRuntimeCache(root string) error {
 	}
 	manifest := filepath.Join(root, runtimeIntegrityManifest)
 	info, err = os.Lstat(manifest)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxRuntimeManifest {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(maxManifest) {
 		return errors.New("runtime integrity manifest missing or invalid")
 	}
 	f, err := os.Open(manifest)
 	if err != nil {
 		return err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, maxRuntimeManifest+1))
+	raw, readErr := io.ReadAll(io.LimitReader(f, int64(maxManifest)+1))
 	if err := errors.Join(readErr, f.Close()); err != nil {
 		return err
 	}
 	var expected map[string]string
-	if len(raw) > maxRuntimeManifest || json.Unmarshal(raw, &expected) != nil || len(expected) == 0 || len(expected) > 4096 {
+	if len(raw) > maxManifest || json.Unmarshal(raw, &expected) != nil || len(expected) == 0 || len(expected) > maxFiles {
 		return errors.New("invalid runtime integrity manifest")
 	}
-	actual, err := runtimeTreeDigests(root)
+	actual, err := runtimeTreeDigestsBounded(root, maxFiles)
 	if err != nil {
 		return err
 	}
