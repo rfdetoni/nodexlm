@@ -23,6 +23,8 @@ import (
 const (
 	BackendLlama     = "llama.cpp"
 	BackendMistralRS = "mistralrs"
+	BackendLlamafile = "llamafile"
+	BackendKoboldCPP = "koboldcpp"
 )
 
 func EffectiveBackend(name string) string {
@@ -30,6 +32,11 @@ func EffectiveBackend(name string) string {
 		return BackendLlama
 	}
 	return name
+}
+
+// ManagedWholeModelBackend identifies adapters with no shared tensor ABI.
+func ManagedWholeModelBackend(name string) bool {
+	return name == BackendMistralRS || name == BackendLlamafile || name == BackendKoboldCPP
 }
 
 type backendLaunchSpec struct {
@@ -114,6 +121,8 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 		}
 		return backendLaunchSpec{Binary: m.Binary, Args: args, Env: []string{"LLAMA_API_KEY=" + key},
 			APIKey: key, ReadyPath: "/health", Timeout: timeout}, nil
+	case BackendLlamafile, BackendKoboldCPP:
+		return m.optionalBackendLaunch(port, nctx, threads, gpu, meta)
 	case BackendMistralRS:
 		if m.VisionProjectorPath != "" {
 			return backendLaunchSpec{}, errors.New("vision projector is supported only by llama.cpp")
@@ -215,4 +224,41 @@ func (m *Managed) normalizeOpenAI(body []byte) ([]byte, error) {
 	}
 	payload["model"] = json.RawMessage(`"default"`)
 	return json.Marshal(payload)
+}
+
+func (m *Managed) optionalBackendLaunch(port, nctx, threads int, gpu string, meta GGUFInfo) (backendLaunchSpec, error) {
+	if len(m.RPCServers) != 0 || m.TrellisRuntime || meta.Trellis || m.VisionProjectorPath != "" ||
+		m.ParallelSlots > 1 || m.MoECPU || m.MoECPULayers != 0 || m.MoECacheMiB != 0 || m.MoECacheCPUShare != 0 ||
+		(m.SpeculativeMode != "" && m.SpeculativeMode != "off") || m.DraftModelPath != "" ||
+		m.BatchSize != 0 || m.UBatchSize != 0 || m.ThreadsBatch != 0 || m.CacheReuseTokens != 0 ||
+		m.PromptCacheMiB != 0 || m.SpeculativeTokens != 0 || m.NUMA != "" ||
+		(m.KVCacheType != "" && m.KVCacheType != "f16") || (m.FlashAttention != "" && m.FlashAttention != "auto") ||
+		(m.LoadMode != "" && m.LoadMode != "auto") || (m.LazyMode != "" && m.LazyMode != "auto") || meta.PoolingType > 0 {
+		return backendLaunchSpec{}, errors.New("optional whole-model runtime requires a text GGUF, one slot, and default native tuning without tensor RPC")
+	}
+	// The reviewed builds are CPU candidates. Never count unverified VRAM
+	// or silently ignore an explicit GPU request.
+	if gpu != "auto" && gpu != "0" {
+		return backendLaunchSpec{}, errors.New("managed optional runtime currently supports CPU-only loading")
+	}
+	key, err := config.RandomSecret()
+	if err != nil {
+		return backendLaunchSpec{}, err
+	}
+	spec := backendLaunchSpec{Binary: m.Binary, APIKey: key, Timeout: 5 * time.Minute}
+	switch m.Backend {
+	case BackendLlamafile:
+		spec.Args = []string{"--server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,
+			"--alias", m.Alias, "--ctx-size", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads),
+			"--gpu-layers", "0", "--no-webui", "--no-agent", "--no-webui-mcp-proxy"}
+		spec.Env = []string{"LLAMA_API_KEY=" + key}
+		spec.ReadyPath = "/health"
+	case BackendKoboldCPP:
+		spec.Args = []string{"--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,
+			"--contextsize", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads), "--usecpu", "--gpulayers", "0",
+			"--skiplauncher", "--quiet"}
+		spec.Env = []string{"KCPP_PASSWORD=" + key}
+		spec.ReadyPath = "/v1/models"
+	}
+	return spec, nil
 }

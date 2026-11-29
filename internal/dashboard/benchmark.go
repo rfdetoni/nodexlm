@@ -227,9 +227,9 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 			benchmarkPhase(ctx, "runtime", "resolving PLE dependencies")
 			_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
 		}
-	} else if local.EffectiveBackend(settings.Backend) == local.BackendMistralRS {
+	} else if local.ManagedWholeModelBackend(local.EffectiveBackend(settings.Backend)) {
 		if nodeID != "" {
-			return InferenceSample{}, errors.New("mistral.rs benchmark cannot target NodexLM RPC Guests")
+			return InferenceSample{}, errors.New("whole-model benchmark cannot target NodexLM RPC Guests")
 		}
 		binary = ""
 	} else if nodeID != "" {

@@ -279,6 +279,12 @@ func (m *Managed) ensure(ctx context.Context) error {
 			launch.Args = append(launch.Args, "--cpu")
 		}
 	}
+	if (m.Backend == BackendLlamafile || m.Backend == BackendKoboldCPP) && launch.Binary == "" {
+		launch.Binary, err = llamaruntime.EnsureOptionalRuntime(ctx, config.DefaultDir(), m.Backend)
+		if err != nil {
+			return fmt.Errorf("%s automatic installation failed: %w", m.Backend, err)
+		}
+	}
 	cmd := exec.Command(launch.Binary, launch.Args...)
 	// Bundled llama.cpp binaries load libggml.so from their own directory.
 	// Without this, startup may fail even when the --help RPC probe passed.

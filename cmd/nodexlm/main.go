@@ -71,7 +71,7 @@ func run(args []string) error {
 	case "doctor":
 		return doctor(args[1:])
 	case "runtimes":
-		return json.NewEncoder(os.Stdout).Encode(local.RuntimeRegistry())
+		return runtimesCommand(args[1:])
 	case "benchmark":
 		return benchmarkCommand(args[1:])
 	case "bench":
@@ -120,6 +120,7 @@ func run(args []string) error {
 
 const usage = `NodexLM — privacy-first distributed local inference
 
+  nodexlm runtimes provision --engine llamafile # install pinned runtime for current platform
   nodexlm doctor [--json]            # diagnose local configuration and runtime
   nodexlm benchmark run --model model.gguf --profile standard --output report.json
   nodexlm benchmark compare --baseline old.json --current new.json
@@ -821,7 +822,7 @@ func node(args []string) error {
 		}
 		*engineName = "litertlm"
 	}
-	if *engineName != "" && !(*engineName == "trellis" && *backend == "" && *path != "") && (!local.IsRegisteredRuntime(*engineName) || *backend == "" || *model == "" || *path != "" || *moeCPU || *moeCPULayers != 0 || *moeCacheMiB != 0 || *threads != 0 || *gpu != "auto" || *contextTokens != 2048) {
+	if *engineName != "" && !((*engineName == "trellis" || local.ManagedWholeModelBackend(*engineName)) && *backend == "" && *path != "") && (!local.IsRegisteredRuntime(*engineName) || *backend == "" || *model == "" || *path != "" || *moeCPU || *moeCPULayers != 0 || *moeCacheMiB != 0 || *threads != 0 || *gpu != "auto" || *contextTokens != 2048) {
 		return errors.New("registered runtime requires --backend and --model; configure native options in that runtime")
 	}
 	var engine worker.Generator
@@ -851,14 +852,24 @@ func node(args []string) error {
 			if cpu <= 0 {
 				cpu = hardware.PhysicalCPUCount()
 			}
-			resolved, trellis, resolveErr := resolveCLIModelRuntime(context.Background(), *dir, *bin, *path, *engineName == "trellis")
-			if resolveErr != nil {
-				return resolveErr
+			var resolved string
+			var trellis bool
+			managedBackend := local.BackendLlama
+			if local.ManagedWholeModelBackend(*engineName) {
+				managedBackend = *engineName
+				if *engineName != local.BackendMistralRS {
+					resolved, err = llamaruntime.EnsureOptionalRuntime(context.Background(), *dir, *engineName)
+				}
+			} else {
+				resolved, trellis, err = resolveCLIModelRuntime(context.Background(), *dir, *bin, *path, *engineName == "trellis")
+			}
+			if err != nil {
+				return err
 			}
 			if trellis {
 				*engineName = "trellis"
 			}
-			managed = &local.Managed{Binary: resolved, TrellisRuntime: trellis, ModelPath: *path, Alias: *model, Threads: cpu, ContextTokens: *contextTokens, GPULayers: *gpu, Idle: *idle, MoECPU: *moeCPU, MoECPULayers: *moeCPULayers, MoECacheMiB: *moeCacheMiB}
+			managed = &local.Managed{Backend: managedBackend, Binary: resolved, TrellisRuntime: trellis, ModelPath: *path, Alias: *model, Threads: cpu, ContextTokens: *contextTokens, GPULayers: *gpu, Idle: *idle, MoECPU: *moeCPU, MoECPULayers: *moeCPULayers, MoECacheMiB: *moeCacheMiB}
 			engine = managed
 		}
 	}
@@ -1075,6 +1086,9 @@ func localChat(args []string) error {
 		}
 	case local.BackendMistralRS:
 		resolved = *mistralBin
+	case local.BackendLlamafile, local.BackendKoboldCPP:
+		// The managed launcher provisions the exact reviewed binary.
+		resolved = ""
 	default:
 		return fmt.Errorf("unknown inference engine: %s", *engineName)
 	}

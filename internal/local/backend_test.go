@@ -151,3 +151,21 @@ func TestMistralRSDefaultRequestsPinnedProvisioning(t *testing.T) {
 		t.Fatalf("expected managed provisioning, got %q", spec.Binary)
 	}
 }
+
+func TestOptionalManagedBackendRejectsRPCAndGPU(t *testing.T) {
+	for _, id := range []string{BackendLlamafile, BackendKoboldCPP} {
+		m := &Managed{Backend: id, ModelPath: "/tmp/model.gguf", Alias: "demo"}
+		spec, err := m.backendLaunch(12345, 2048, 2, "auto", GGUFInfo{})
+		if err != nil || spec.APIKey == "" || spec.Binary != "" ||
+			!strings.Contains(strings.Join(spec.Args, " "), "--host 127.0.0.1") {
+			t.Fatalf("%s unsafe or invalid launch: %+v %v", id, spec, err)
+		}
+		if _, err := m.backendLaunch(12345, 2048, 2, "all", GGUFInfo{}); err == nil {
+			t.Fatal("unverified GPU accepted")
+		}
+		m.RPCServers = []string{"127.0.0.1:7777"}
+		if _, err := m.backendLaunch(12345, 2048, 2, "0", GGUFInfo{}); err == nil {
+			t.Fatal("incompatible tensor RPC accepted")
+		}
+	}
+}

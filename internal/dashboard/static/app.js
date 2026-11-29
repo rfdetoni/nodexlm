@@ -897,12 +897,19 @@ bindForm('importDirectoryForm','importDirectoryButton',async()=>{
 });
 bindForm('downloadForm','startDownload',async()=>{await api('/api/download','POST',{url:$('downloadUrl').value,name:$('downloadName').value});notice('Download iniciado');await refresh()});
 function configureBackendUI(){
- const other=$('runtimeBackend').value==='mistralrs';
+ const backend=$('runtimeBackend').value;
+ const other=backend!=='llama.cpp';
+ const cpu=backend==='llamafile'||backend==='koboldcpp';
  $('distributed').disabled=other;
  $('hostGpu').disabled=other;
+ $('gpuLayers').disabled=cpu;
+ if(cpu){
+  $('hostGpu').value='cpu';
+  $('gpuLayers').value='0';
+ }
  if(other && $('distributed').checked){
   $('distributed').checked=false;
-  notice('mistral.rs experimental usa apenas o Host; Guests RPC permanecem no llama.cpp.');
+  notice('Motor alternativo executa o modelo integralmente; Guests tensor RPC permanecem no llama.cpp.');
  }
 }
 $('runtimeBackend').addEventListener('change',configureBackendUI);

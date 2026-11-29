@@ -236,7 +236,11 @@ func extractTar(r io.Reader, root string) error {
 		return err
 	}
 	defer gz.Close()
-	t := tar.NewReader(gz)
+	return extractTarStream(gz, root, 2<<30)
+}
+
+func extractTarStream(r io.Reader, root string, maxExpanded int64) error {
+	t := tar.NewReader(r)
 	var total int64
 	regular := make(map[string]bool)
 	aliases := make(map[string]string)
@@ -281,6 +285,12 @@ func extractTar(r io.Reader, root string) error {
 		if err != nil {
 			return err
 		}
+		// Some upstream tarballs explicitly include the archive root.
+		// Only the directory entry itself is harmless; files/links named
+		// "." still fail securePath.
+		if h.Typeflag == tar.TypeDir && (h.Name == "." || h.Name == "./") {
+			continue
+		}
 		extracted, err := securePath(root, h.Name)
 		if err != nil {
 			return err
@@ -299,7 +309,7 @@ func extractTar(r io.Reader, root string) error {
 				return errors.New("oversized archive entry")
 			}
 			total += h.Size
-			if total > 2<<30 {
+			if total > maxExpanded {
 				return errors.New("runtime archive expanded size limit exceeded")
 			}
 			if aliases[name] != "" || regular[name] {
@@ -337,6 +347,10 @@ func extractTar(r io.Reader, root string) error {
 }
 
 func extractZip(f *os.File, root string) error {
+	return extractZipBounded(f, root, 2<<30)
+}
+
+func extractZipBounded(f *os.File, root string, maxExpanded uint64) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -363,8 +377,11 @@ func extractZip(f *os.File, root string) error {
 			}
 			continue
 		}
+		if item.UncompressedSize64 > maxExpanded-total {
+			return errors.New("runtime archive expanded size limit exceeded")
+		}
 		total += item.UncompressedSize64
-		if total > 2<<30 {
+		if total > maxExpanded {
 			return errors.New("runtime archive expanded size limit exceeded")
 		}
 		rd, err := item.Open()

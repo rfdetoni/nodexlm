@@ -315,11 +315,19 @@ func (m *Manager) validate(s Settings) error {
 		return errors.New("Guest principal exige distribuição RPC habilitada")
 	}
 	backend := local.EffectiveBackend(s.Backend)
-	if backend != local.BackendLlama && backend != local.BackendMistralRS {
-		return errors.New("unsupported backend; select llama.cpp or mistralrs")
+	if backend != local.BackendLlama && !local.ManagedWholeModelBackend(backend) {
+		return errors.New("unsupported managed backend")
 	}
-	if backend == local.BackendMistralRS && (s.Distributed || s.RPCNativeScheduler) {
-		return errors.New("mistral.rs cannot distribute GGUF over NodexLM RPC Guests; select llama.cpp for distributed inference")
+	if local.ManagedWholeModelBackend(backend) && (s.Distributed || s.RPCNativeScheduler) {
+		return errors.New("whole-model backend cannot distribute GGUF over NodexLM RPC Guests; select llama.cpp for tensor RPC")
+	}
+	if backend == local.BackendLlamafile || backend == local.BackendKoboldCPP {
+		if !llamaruntime.OptionalRuntimeAvailable(backend) {
+			return errors.New("no pinned runtime artifact for this platform")
+		}
+		if s.HostGPU != "cpu" || s.GPULayers != "0" {
+			return errors.New("managed optional CPU backend requires host_gpu=cpu and gpu_layers=0")
+		}
 	}
 	if s.Threads < 1 || s.Threads > 256 || s.ContextTokens < 256 || s.ContextTokens > 262144 || s.MoECPULayers < 0 || s.MoECPULayers > 1024 || s.MoECacheMiB < 0 || s.MoECacheMiB > 65536 || s.MoECPU && s.MoECPULayers > 0 || (s.PlacementStrategy != "" && s.PlacementStrategy != "capacity" && s.PlacementStrategy != "speed") {
 		return errors.New("invalid runtime limits or conflicting MoE settings")
@@ -771,8 +779,8 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			m.setPhase("resolving_model_dependencies")
 			_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
 		}
-	} else if local.EffectiveBackend(s.Backend) == local.BackendMistralRS {
-		// This opt-in backend is separately resolved by local.Managed.
+	} else if local.ManagedWholeModelBackend(local.EffectiveBackend(s.Backend)) {
+		// Whole-model backends are separately resolved by local.Managed.
 		resolved = ""
 	} else if usingRPC && (m.binary == "" || m.binary == "llama-server") {
 		resolved, _, err = llamaruntime.EnsureDistributed(ctx, m.dir, effectiveHostRuntimeBackend(s.HostGPU))
