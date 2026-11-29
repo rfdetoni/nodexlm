@@ -236,7 +236,9 @@ func testTrellisParallelModel(t *testing.T, ctx context.Context, server, model s
 				t.Fatal(err)
 			}
 			var output bytes.Buffer
-			cmd := exec.CommandContext(runCtx, server, "--host", "127.0.0.1", "--port", port,
+			// The pinned Trellis fork maps native LLAMA_LOG_INFO to trace
+			// (level 4), not the server's default info level 3.
+			cmd := exec.CommandContext(runCtx, server, "--log-verbosity", "4", "--host", "127.0.0.1", "--port", port,
 				"--model", model, "--rpc", strings.Join(endpoints, ","), "--gpu-layers", "all",
 				"--split-mode", "layer", "--tensor-split", "1,1", "--load-mode", mode,
 				"--ctx-size", "256", "--threads", "2", "--parallel", "1", "--no-webui")
