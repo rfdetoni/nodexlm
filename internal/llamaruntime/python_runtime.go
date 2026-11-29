@@ -32,6 +32,14 @@ func pythonRuntimeArtifact(id, goos, arch string) (pythonRuntimePin, bool) {
 			return pythonRuntimePin{"0.34.0+cpu", "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-macosx_11_0_arm64.whl", "vllm-0.34.0+cpu-", "cd0abe2a9d698bc0bef36ac9aa38da34307c53572ddee60ca35faef280af99d2", "vllm.entrypoints.openai.api_server", 24 << 30}, true
 		}
 	}
+	if goos == "linux" && arch == "amd64" {
+		switch id {
+		case "sglang":
+			return pythonRuntimePin{"0.5.23", "sglang==0.5.23", "sglang-0.5.23-cp312-cp312-manylinux_2_34_x86_64", "8d257a319395b322bb1be327d05e5528859358153c8563b04c0a4a3c8af164b6", "sglang.launch_server", 48 << 30}, true
+		case "vllm":
+			return pythonRuntimePin{"0.34.0-cuda", "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0-cp38-abi3-manylinux_2_28_x86_64.whl", "vllm-0.34.0-cp38-", "79ca4b3cd74aec08c4bf476bdf0cb15735b605ae5368526a2faae1e30f044ca2", "vllm.entrypoints.openai.api_server", 48 << 30}, true
+		}
+	}
 	return pythonRuntimePin{}, false
 }
 
@@ -47,7 +55,15 @@ func EnsurePythonRuntime(ctx context.Context, home, id string) (string, error) {
 	if os.Getenv("NODEXLM_EXPERIMENTAL_PYTHON_RUNTIMES") != "1" {
 		return "", errors.New("Python runtime candidates require NODEXLM_EXPERIMENTAL_PYTHON_RUNTIMES=1")
 	}
-	python, err := exec.LookPath("python3")
+	cuda := runtime.GOOS == "linux"
+	if cuda && os.Getenv("NODEXLM_EXPERIMENTAL_CUDA_RUNTIMES") != "1" {
+		return "", errors.New("CUDA runtime candidates require NODEXLM_EXPERIMENTAL_CUDA_RUNTIMES=1")
+	}
+	pythonName := "python3"
+	if cuda {
+		pythonName = "python3.12"
+	}
+	python, err := exec.LookPath(pythonName)
 	if err != nil {
 		return "", errors.New("Python 3.11–3.13 with pip required")
 	}
@@ -57,7 +73,14 @@ func EnsurePythonRuntime(ctx context.Context, home, id string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	version, err := exec.CommandContext(ctx, python, "-I", "-c", "import sys,platform; assert sys.version_info.major == 3 and 11 <= sys.version_info.minor <= 13 and platform.machine() == 'arm64'; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Output()
+	versionProbe := "import sys,platform; assert sys.version_info.major == 3 and 11 <= sys.version_info.minor <= 13 and platform.machine() == 'arm64'; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+	if cuda {
+		versionProbe = "import sys,platform; assert sys.version_info[:2] == (3,12) and platform.machine() == 'x86_64'; print('3.12')"
+		if err := probeCUDADevice(ctx); err != nil {
+			return "", err
+		}
+	}
+	version, err := exec.CommandContext(ctx, python, "-I", "-c", versionProbe).Output()
 	if err != nil {
 		return "", errors.New("compatible native Python 3.11–3.13 required")
 	}
@@ -156,6 +179,20 @@ func EnsurePythonRuntime(ctx context.Context, home, id string) (string, error) {
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("%s entrypoint probe failed: %w (log: %s)", id, err, log.Name())
 	}
+	if cuda {
+		// A successful wheel install and CLI help are insufficient: require
+		// the resolved torch build to actually initialize a CUDA device.
+		code := "import sys; sys.path.insert(0,sys.argv[1]); import torch; assert torch.cuda.is_available(); torch.zeros(1,device='cuda'); torch.cuda.synchronize()"
+		deviceCtx, stopDevice := context.WithTimeout(ctx, 60*time.Second)
+		device := exec.CommandContext(deviceCtx, python, "-I", "-B", "-c", code, filepath.Join(payload, "site"))
+		device.Env = pythonInstallEnv()
+		device.Stdout, device.Stderr = log, log
+		err := device.Run()
+		stopDevice()
+		if err != nil {
+			return "", fmt.Errorf("%s CUDA execution preflight failed: %w (log: %s)", id, err, log.Name())
+		}
+	}
 	if err := sealRuntimeCacheBounded(payload, 100000, 32<<20); err != nil {
 		return "", err
 	}
@@ -227,5 +264,23 @@ func wheelLock(ctx context.Context, dir, root, digest string, limit uint64) (str
 	if !rootFound {
 		return "", errors.New("pinned root wheel missing")
 	}
-	return strings.Join(lines, "\n")+"\n", nil
+	return strings.Join(lines, "\n") + "\n", nil
+}
+
+func probeCUDADevice(ctx context.Context) error {
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probe, "nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return errors.New("CUDA candidate requires a working NVIDIA driver and nvidia-smi")
+	}
+	// Conservative candidate admission: Ampere or newer. Do not promise
+	// support for older GPUs or all kernels solely from CUDA availability.
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		major, _, ok := strings.Cut(strings.TrimSpace(line), ".")
+		if ok && (major == "8" || major == "9" || major == "10" || major == "11" || major == "12") {
+			return nil
+		}
+	}
+	return errors.New("CUDA candidate requires an NVIDIA GPU with compute capability >= 8.0")
 }

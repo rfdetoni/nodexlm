@@ -899,7 +899,7 @@ bindForm('downloadForm','startDownload',async()=>{await api('/api/download','POS
 function configureBackendUI(){
  const backend=$('runtimeBackend').value;
  const other=backend!=='llama.cpp';
- const cpu=backend==='llamafile'||backend==='koboldcpp'||backend==='ik_llama.cpp';
+ const cpu=backend==='llamafile'||backend==='koboldcpp'||backend==='ik_llama.cpp'||backend==='ollama';
  $('distributed').disabled=other;
  $('hostGpu').disabled=other;
  $('gpuLayers').disabled=cpu;

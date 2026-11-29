@@ -26,6 +26,7 @@ const (
 	BackendLlamafile = "llamafile"
 	BackendKoboldCPP = "koboldcpp"
 	BackendIK        = "ik_llama.cpp"
+	BackendOllama    = "ollama"
 )
 
 func EffectiveBackend(name string) string {
@@ -41,7 +42,7 @@ func ManagedWholeModelBackend(name string) bool {
 }
 
 func IsOptionalCPUBackend(name string) bool {
-	return name == BackendLlamafile || name == BackendKoboldCPP || name == BackendIK
+	return name == BackendLlamafile || name == BackendKoboldCPP || name == BackendIK || name == BackendOllama
 }
 
 type backendLaunchSpec struct {
@@ -126,7 +127,7 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 		}
 		return backendLaunchSpec{Binary: m.Binary, Args: args, Env: []string{"LLAMA_API_KEY=" + key},
 			APIKey: key, ReadyPath: "/health", Timeout: timeout}, nil
-	case BackendLlamafile, BackendKoboldCPP, BackendIK:
+	case BackendLlamafile, BackendKoboldCPP, BackendIK, BackendOllama:
 		return m.optionalBackendLaunch(port, nctx, threads, gpu, meta)
 	case BackendMistralRS:
 		if m.VisionProjectorPath != "" {
@@ -189,6 +190,12 @@ func backendIsReady(backend string, response *http.Response) bool {
 	if response.StatusCode != http.StatusOK {
 		return false
 	}
+	if backend == BackendOllama {
+		var version struct {
+			Version string `json:"version"`
+		}
+		return json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&version) == nil && version.Version == "0.40.19"
+	}
 	if backend != BackendMistralRS {
 		return true
 	}
@@ -209,15 +216,24 @@ func backendIsReady(backend string, response *http.Response) bool {
 }
 
 func (m *Managed) normalizeModel(req *protocol.ChatRequest) {
-	if EffectiveBackend(m.Backend) == BackendMistralRS {
+	switch EffectiveBackend(m.Backend) {
+	case BackendMistralRS:
 		req.Model = "default"
+	case BackendOllama:
+		req.Model = ollamaModelID
 	}
 }
 
 // Rewrite only the model identifier inside authenticated user requests. Do not
 // modify tools/messages or expose the upstream, unauthenticated HTTP API.
 func (m *Managed) normalizeOpenAI(body []byte) ([]byte, error) {
-	if EffectiveBackend(m.Backend) != BackendMistralRS {
+	var model string
+	switch EffectiveBackend(m.Backend) {
+	case BackendMistralRS:
+		model = "default"
+	case BackendOllama:
+		model = ollamaModelID
+	default:
 		return body, nil
 	}
 	var payload map[string]json.RawMessage
@@ -227,7 +243,7 @@ func (m *Managed) normalizeOpenAI(body []byte) ([]byte, error) {
 	if payload == nil {
 		return nil, errors.New("OpenAI request must be a JSON object")
 	}
-	payload["model"] = json.RawMessage(`"default"`)
+	payload["model"], _ = json.Marshal(model)
 	return json.Marshal(payload)
 }
 
@@ -245,6 +261,21 @@ func (m *Managed) optionalBackendLaunch(port, nctx, threads int, gpu string, met
 	// or silently ignore an explicit GPU request.
 	if gpu != "auto" && gpu != "0" {
 		return backendLaunchSpec{}, errors.New("managed optional runtime currently supports CPU-only loading")
+	}
+	if m.Backend == BackendOllama {
+		if os.Getenv("NODEXLM_EXPERIMENTAL_OLLAMA") != "1" {
+			return backendLaunchSpec{}, errors.New("managed Ollama requires NODEXLM_EXPERIMENTAL_OLLAMA=1; its loopback server does not authenticate local callers")
+		}
+		if strings.Contains(strings.ToLower(filepath.Base(m.ModelPath)), "-00001-of-") {
+			return backendLaunchSpec{}, errors.New("managed Ollama import requires a single GGUF file")
+		}
+		if m.Binary != "" {
+			return backendLaunchSpec{}, errors.New("managed Ollama requires the pinned automatic runtime")
+		}
+		return backendLaunchSpec{Args: []string{"serve"}, ReadyPath: "/api/version", Timeout: 30 * time.Minute,
+			Env: []string{"OLLAMA_HOST=127.0.0.1:" + strconv.Itoa(port), "OLLAMA_NO_CLOUD=1",
+				"OLLAMA_NUM_PARALLEL=1", "OLLAMA_MAX_LOADED_MODELS=1", "OLLAMA_CONTEXT_LENGTH=" + strconv.Itoa(nctx),
+				"CUDA_VISIBLE_DEVICES=-1", "HIP_VISIBLE_DEVICES=-1", "ROCR_VISIBLE_DEVICES=-1"}}, nil
 	}
 	key, err := config.RandomSecret()
 	if err != nil {

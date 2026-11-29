@@ -51,3 +51,15 @@ func TestPythonWheelLockRejectsCorruptionAndNonWheels(t *testing.T) {
 		t.Fatal("source distribution accepted")
 	}
 }
+
+func TestLinuxCUDAWheelPins(t *testing.T) {
+	for _, id := range []string{"vllm", "sglang"} {
+		p, ok := pythonRuntimeArtifact(id, "linux", "amd64")
+		if !ok || len(p.digest) != 64 || p.disk < 24<<30 {
+			t.Fatalf("missing Linux CUDA candidate for %s", id)
+		}
+		if _, ok := pythonRuntimeArtifact(id, "windows", "amd64"); ok {
+			t.Fatal("Linux wheel accepted on Windows")
+		}
+	}
+}

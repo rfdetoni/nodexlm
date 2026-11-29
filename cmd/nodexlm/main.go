@@ -857,7 +857,7 @@ func node(args []string) error {
 			managedBackend := local.BackendLlama
 			if local.ManagedWholeModelBackend(*engineName) {
 				managedBackend = *engineName
-				if *engineName != local.BackendMistralRS {
+				if *engineName != local.BackendMistralRS && *engineName != local.BackendOllama {
 					resolved, err = llamaruntime.EnsureOptionalRuntime(context.Background(), *dir, *engineName)
 				}
 			} else {
@@ -1086,7 +1086,7 @@ func localChat(args []string) error {
 		}
 	case local.BackendMistralRS:
 		resolved = *mistralBin
-	case local.BackendLlamafile, local.BackendKoboldCPP, local.BackendIK:
+	case local.BackendLlamafile, local.BackendKoboldCPP, local.BackendIK, local.BackendOllama:
 		// The managed launcher provisions the exact reviewed binary.
 		resolved = ""
 	default:

@@ -74,6 +74,7 @@ type Managed struct {
 	endpoint       *Engine
 	idleTimer      *time.Timer
 	systemInfo     string
+	runtimeRelease func()
 	nativeActivity atomic.Pointer[nativeTrace]
 }
 
@@ -189,6 +190,10 @@ func (m *Managed) ensure(ctx context.Context) error {
 			m.endpoint = nil
 		}
 	}
+	if m.runtimeRelease != nil {
+		m.runtimeRelease()
+		m.runtimeRelease = nil
+	}
 	m.nativeActivity.Store(nil)
 	if EffectiveBackend(m.Backend) == BackendLlama && (m.Binary == "" || m.Binary == "llama-server") {
 		executable, err := llamaruntime.AutoExecutable(ctx, config.DefaultDir(), m.Binary)
@@ -285,6 +290,20 @@ func (m *Managed) ensure(ctx context.Context) error {
 			return fmt.Errorf("%s automatic installation failed: %w", m.Backend, err)
 		}
 	}
+	var ollama *ollamaImport
+	if m.Backend == BackendOllama {
+		ollama, err = prepareOllamaImport(ctx, m.ModelPath)
+		if err != nil {
+			return err
+		}
+		defer ollama.file.Close()
+		defer func() {
+			if ollama.release != nil {
+				ollama.release()
+			}
+		}()
+		launch.Env = append(launch.Env, "OLLAMA_MODELS="+ollama.dir)
+	}
 	if m.Backend == BackendIK {
 		keyFile, err := os.CreateTemp("", "nodexlm-ik-key-")
 		if err != nil {
@@ -327,7 +346,11 @@ func (m *Managed) ensure(ctx context.Context) error {
 		if mode := os.Getenv("NODEXLM_SMOLMAX_MODE"); mode != "" && mode != "off" {
 			return errors.New("smolmax requires the llama.cpp backend")
 		}
-		cmd.Env = append(llamaruntime.NativeEnvironment(launch.Binary), launch.Env...)
+		if ollama != nil {
+			cmd.Env = ollamaEnvironment(llamaruntime.NativeEnvironment(launch.Binary), launch.Env)
+		} else {
+			cmd.Env = append(llamaruntime.NativeEnvironment(launch.Binary), launch.Env...)
+		}
 	}
 	process.KillWithParent(cmd)
 	// llama.cpp versions and GPU backends may log startup information to
@@ -396,10 +419,21 @@ func (m *Managed) ensure(ctx context.Context) error {
 			return backendIsReady(EffectiveBackend(m.Backend), res)
 		}()
 		if ready {
+			if ollama != nil {
+				if err := ollama.load(startup, endpoint, nctx, threads); err != nil {
+					stopProcess()
+					endpoint.HTTP.CloseIdleConnections()
+					return err
+				}
+			}
 			select {
 			case <-exit.done:
 				return fmt.Errorf("%s exited before becoming ready: %v; recent native output: %s", EffectiveBackend(m.Backend), exit.err, stderr.String())
 			default:
+			}
+			if ollama != nil {
+				m.runtimeRelease = ollama.release
+				ollama.release = nil
 			}
 			m.started = cmd
 			m.processExit = exit
@@ -435,6 +469,15 @@ func (m *Managed) startupContext(ctx context.Context, timeout time.Duration) (co
 func (m *Managed) stopLocked() {
 	m.nativeActivity.Store(nil)
 	if m.started != nil {
+		if m.Backend == BackendOllama && m.endpoint != nil {
+			// Ask the native scheduler to release its runner before
+			// terminating the loopback server. Bound shutdown latency.
+			unload, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = ollamaJSON(unload, m.endpoint, "/api/generate", map[string]any{
+				"model": ollamaModelID, "stream": false, "keep_alive": 0,
+			})
+			cancel()
+		}
 		_ = m.started.Process.Kill()
 		if m.processExit != nil {
 			<-m.processExit.done
@@ -442,6 +485,10 @@ func (m *Managed) stopLocked() {
 		m.started = nil
 		m.processExit = nil
 		m.endpoint = nil
+	}
+	if m.runtimeRelease != nil {
+		m.runtimeRelease()
+		m.runtimeRelease = nil
 	}
 }
 func (m *Managed) Close() {
