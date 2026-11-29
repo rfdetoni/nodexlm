@@ -35,7 +35,7 @@ func RuntimeRegistry() []RuntimeDescriptor {
 		{"sglang", "SGLang", "whole-model worker", "openai", "operator-endpoint", false},
 		{"mlx-lm", "MLX-LM", "whole-model worker", "openai", "operator-endpoint", false},
 		{"litertlm", "LiteRT-LM", "whole-model worker", "openai", "pinned-install-macos-arm64 / operator-endpoint", false},
-		{"ik_llama.cpp", "ik_llama.cpp", "whole-model worker", "openai", "operator-endpoint", false},
+		{"ik_llama.cpp", "ik_llama.cpp", "whole-model worker", "openai", "pinned-source-install / operator-endpoint", false},
 		{"llamafile", "llamafile", "managed Host / whole-model worker", "openai", "pinned-managed-cpu", false},
 		{"koboldcpp", "KoboldCpp", "managed Host / whole-model worker", "openai", "pinned-managed-cpu", false},
 		{"lmstudio", "LM Studio", "whole-model worker", "openai", "operator-endpoint", false},

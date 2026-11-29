@@ -10,6 +10,7 @@ The default model selection remains llama.cpp / Trellis format admission.
 | KoboldCpp | v1.125.1 | Linux/Windows AMD64; macOS ARM64 | CPU GGUF |
 | Ollama | v0.40.19 | Linux/Windows AMD64 and ARM64; macOS AMD64/ARM64 | existing local endpoint only |
 | LiteRT-LM | v0.20.0 | macOS ARM64 native CLI; existing optional Android build unchanged | existing local endpoint only |
+| ik_llama.cpp | c9643aeba313e38bf49d03596c0c14484b2021f9 | Desktop CPU source build; requires git, CMake and compiler | existing local endpoint only |
 | OpenVINO Model Server | v2026.4.1 | Ubuntu 22.04/24.04 AMD64 and Windows AMD64 | existing local endpoint only |
 
 The binary catalog uses official release URLs, exact asset lengths and SHA-256
@@ -34,9 +35,9 @@ generated key. Optional whole-model Guest commands still require a local model
 path and an enrolled Guest. The Host does not yet remotely provision or
 transfer whole-model workloads on demand.
 
-Ollama, LiteRT-LM and OpenVINO installers only prepare binaries. Their model
+Ollama, LiteRT-LM, ik_llama.cpp and OpenVINO installers only prepare binaries. Their model
 formats, runtime dependencies and launch contracts must be separately admitted.
 Do not treat installation as proof of model serving. vLLM, SGLang, MLX-LM,
-ik_llama.cpp, TabbyAPI, TGI, TensorRT-LLM and LM Studio remain registered
+TabbyAPI, TGI, TensorRT-LLM and LM Studio remain registered
 operator endpoints until immutable platform-specific packages and actual
 execution gates are reviewed.
