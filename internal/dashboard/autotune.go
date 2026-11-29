@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ type TuneCandidate struct {
 
 type TuneReport struct {
 	Fingerprint    string          `json:"fingerprint"`
+	Runtime        string          `json:"runtime,omitempty"`
 	PlacementFixed bool            `json:"placement_fixed,omitempty"`
 	MeasuredAt     time.Time       `json:"measured_at"`
 	Candidates     []TuneCandidate `json:"candidates"`
@@ -76,6 +78,19 @@ func tuneCandidates(s Settings, physical int, slowRPC bool, link ...string) []Tu
 		add("ngram", candidate)
 	}
 	return rows
+}
+
+// Trellis candidates vary only options used by its pinned CPU-host adapter.
+// Speculation and the stock native scheduler are deliberately excluded.
+func trellisTuneCandidates(s Settings, physical int, link string) []TuneCandidate {
+	rows := tuneCandidates(s, physical, false, link)
+	out := rows[:0]
+	for _, row := range rows {
+		if row.Name == "baseline" || row.Name == "cpu" || row.Name == "prefill" {
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // A controlled cluster benchmark records selected Guest IDs as a prefix of
@@ -132,6 +147,7 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 	}
 	s := m.settings
 	provider := m.rpcEndpoints
+	trellisMode, trellisProvider := m.trellisRPCMode, m.trellisRPCProvider
 	m.poolCancel = cancel
 	m.mu.Unlock()
 	defer func() { m.mu.Lock(); m.poolCancel = nil; m.mu.Unlock() }()
@@ -148,13 +164,33 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 		return TuneReport{}, err
 	}
 	if meta.Trellis {
-		return TuneReport{}, errors.New("Trellis autotuning is not yet validated; use controlled Host/cluster benchmarks")
+		if err := validateTrellisBenchmark(); err != nil {
+			return TuneReport{}, err
+		}
+		// A first-use PLE download changes the benchmark identity. Resolve
+		// it before capturing the baseline rather than rejecting the report.
+		benchmarkPhase(ctx, "runtime", "resolving PLE dependencies")
+		if _, err := local.EnsureTrellisPLE(ctx, path, meta, nil); err != nil {
+			return TuneReport{}, err
+		}
+		if node != "" {
+			benchmarkPhase(ctx, "runtime", "provisioning compatible Trellis Guests")
+			restore, err := startTrellisBenchmark(ctx, node, trellisMode, trellisProvider)
+			if err != nil {
+				return TuneReport{}, err
+			}
+			defer restore()
+			provider = trellisProvider
+		}
 	}
 	fingerprint := m.benchmarkSignature(s, model)
 	if fingerprint == "" {
 		return TuneReport{}, errors.New("invalid model for autotuning")
 	}
 	report := TuneReport{Fingerprint: fingerprint, MeasuredAt: time.Now()}
+	if meta.Trellis {
+		report.Runtime = "trellis-cpu-host"
+	}
 	var fixed *benchmarkPlacement
 	if node == "cluster" {
 		fixed = &benchmarkPlacement{}
@@ -198,7 +234,10 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 		link = m.prefillLink(first.BenchmarkTopology)
 	}
 	candidates := tuneCandidates(s, hardware.PhysicalCPUCount(), slowRPC, link)[1:]
-	if node != "" {
+	if meta.Trellis {
+		candidates = trellisTuneCandidates(s, hardware.PhysicalCPUCount(), link)[1:]
+	}
+	if node != "" && !meta.Trellis {
 		candidate := s
 		candidate.RPCNativeScheduler = !s.RPCNativeScheduler
 		candidates = append(candidates, TuneCandidate{Name: "native_scheduler", Settings: candidate})
@@ -217,7 +256,12 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 		measure(row)
 	}
 	// Optimize actual latency, including prefill, on identical workloads.
-	report.Recommended = recommendLatencySettings(report.Candidates)
+	// These measurements do not describe an experimental GPU Host.
+	// Keep the report, but never recommend CPU tuning for a GPU placement.
+	if !meta.Trellis || (os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") != "1" &&
+		(s.HostGPU == "" || s.HostGPU == "auto" || s.HostGPU == "cpu" || s.GPULayers == "0")) {
+		report.Recommended = recommendLatencySettings(report.Candidates)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if fingerprint != m.benchmarkSignature(m.settings, model) {

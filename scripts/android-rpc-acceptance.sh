@@ -52,6 +52,16 @@ snapshot() {
     printf '\n'
     printf 'rpc_process_memory:\n'
     adb "${args[@]}" shell dumpsys meminfo dev.nodexlm.app:rpc 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL RSS:|TOTAL SWAP PSS:|Native Heap|Dalvik Heap|Graphics|TOTAL[[:space:]]+[0-9]' || :
+    printf 'trellis_native_processes:\n'
+    # Process name only: never record command lines or private socket paths.
+    adb "${args[@]}" shell ps -A -o PID,PPID,NAME 2>/dev/null | grep -E 'libnodexlm_trellis_(worker|selftest)\.so$' || :
+    local worker_pids worker_pid
+    worker_pids="$(adb "${args[@]}" shell ps -A -o PID,NAME 2>/dev/null | awk '/libnodexlm_trellis_worker[.]so$/ {print $1}' | tr -d '\r' || :)"
+    for worker_pid in $worker_pids; do
+      [[ "$worker_pid" =~ ^[0-9]+$ ]] || continue
+      printf 'trellis_worker_pid=%s\n' "$worker_pid"
+      adb "${args[@]}" shell dumpsys meminfo "$worker_pid" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL RSS:|TOTAL SWAP PSS:|Native Heap|TOTAL[[:space:]]+[0-9]' || :
+    done
     printf 'ui_process_memory:\n'
     adb "${args[@]}" shell dumpsys meminfo dev.nodexlm.app 2>/dev/null | grep -E '\*\* MEMINFO in pid|TOTAL PSS:|TOTAL RSS:|TOTAL SWAP PSS:|Native Heap|Dalvik Heap|Graphics|TOTAL[[:space:]]+[0-9]' || :
     printf 'process_cpu:\n'

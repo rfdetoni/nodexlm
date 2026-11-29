@@ -185,3 +185,13 @@ eligible count, rather than accepting only the first ready Guest. Cancellation
 still restores the stock policy. Stock and Trellis tensor microbenchmarks use
 their respective wire revisions and separate cache files. Controlled CPU Host
 Trellis inference rates are not used to predict experimental GPU placements.
+
+### Controlled autotuning
+
+Trellis autotuning now uses the same pinned CPU-Host benchmark path, including
+one signed provisioning transition for an RPC target and restoration after
+cleanup. Only CPU thread counts and prefill batch sizes are varied; stock
+speculative modes and native scheduler toggles are excluded. The report
+identifies the measured runtime as trellis-cpu-host and does not recommend
+CPU settings for a requested GPU Host. This is an experimental measurement
+path, not a claim of improved tokens/s on untested physical devices.

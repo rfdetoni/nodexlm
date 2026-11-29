@@ -11,6 +11,7 @@ on:
       - 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp'
       - 'internal/rpcmesh/probe.go'
       - 'internal/rpcmesh/trellis_candidate_test.go'
+      - 'internal/rpcmesh/microbench.go'
       - 'internal/coordinator/trellis_native_integration_test.go'
       - 'internal/coordinator/runtime_policy.go'
       - 'internal/coordinator/server.go'
@@ -34,6 +35,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Configure bounded native compiler cache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+          ccache --set-config=max_size=1G
+          ccache --set-config=compiler_check=content
+          ccache --set-config=base_dir="$RUNNER_TEMP"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: trellis-cpu-v1-${{ runner.os }}-${{ hashFiles('scripts/install-trellis-runtime.sh', 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp') }}
       - name: Validate installer syntax before native compilation
         run: bash -n scripts/install-trellis-runtime.sh
       - name: Compile and validate isolated Trellis CPU RPC candidate
@@ -51,7 +65,8 @@ jobs:
           GOTOOLCHAIN: auto
         run: |
           export NODEXLM_TRELLIS_TEST_WORKER="$RUNNER_TEMP/trellis/runtimes/trellis/dc5521842f7991ceae73139f9d242d8f877e12d4/cpu-rpc-candidate/bin/ggml-rpc-server"
-          go test ./internal/rpcmesh -run '^TestTrellisNativeCandidate
+          go test ./internal/rpcmesh -run '^TestTrellisNativeCandidate$' -count=1 -v
+          go test ./internal/coordinator -run '^TestTrellisNativeAuthenticatedCluster$' -count=1 -v
 
   android-cpu:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -66,71 +81,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v4
-      - name: Cross-compile isolated Android CPU RPC candidates (not device certification)
-        shell: bash
-        run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          if [[ ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
-            sdkmanager --install 'ndk;27.2.12479018'
-          fi
-          bash -n scripts/build-android-trellis-candidate.sh
-          bash scripts/build-android-trellis-candidate.sh "$RUNNER_TEMP/trellis-android-cpu"
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/trellis-android-cpu.tar.gz" trellis-android-cpu
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: trellis-android-cpu-crosscompiled
-          path: ${{ runner.temp }}/trellis-android-cpu.tar.gz
-          if-no-files-found: error
-          retention-days: 5
- -count=1 -v
-          go test ./internal/coordinator -run '^TestTrellisNativeAuthenticatedCluster
-
-  android-cpu:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v4
-      - name: Cross-compile isolated Android CPU RPC candidates (not device certification)
-        shell: bash
-        run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          if [[ ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
-            sdkmanager --install 'ndk;27.2.12479018'
-          fi
-          bash -n scripts/build-android-trellis-candidate.sh
-          bash scripts/build-android-trellis-candidate.sh "$RUNNER_TEMP/trellis-android-cpu"
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/trellis-android-cpu.tar.gz" trellis-android-cpu
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: trellis-android-cpu-crosscompiled
-          path: ${{ runner.temp }}/trellis-android-cpu.tar.gz
-          if-no-files-found: error
-          retention-days: 5
- -count=1 -v
-
-  android-cpu:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v4
+          packages: 'platform-tools'
       - name: Cross-compile isolated Android CPU RPC candidates (not device certification)
         shell: bash
         run: |
