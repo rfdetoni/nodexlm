@@ -1,6 +1,8 @@
 name: Benchmarks Pages
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['benchmarks/**', '.github/workflows/benchmarks-pages.yml']
   push:
     branches: [main]
     paths: ['benchmarks/**', '.github/workflows/benchmarks-pages.yml']
@@ -10,17 +12,24 @@ concurrency:
   group: benchmarks-pages
   cancel-in-progress: false
 jobs:
+  # Rendering is always required. Publishing needs Pages enabled and the repository variable set.
   build:
+    permissions:
+      contents: read
+      pages: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {persist-credentials: false}
       - run: python3 benchmarks/render.py --output site/index.html
-      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+      - if: github.event_name != 'pull_request' && vars.NODEXLM_PUBLISH_BENCHMARKS == 'true'
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b
+      - if: github.event_name != 'pull_request' && vars.NODEXLM_PUBLISH_BENCHMARKS == 'true'
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
         with: {path: site}
   deploy:
+    if: github.event_name != 'pull_request' && vars.NODEXLM_PUBLISH_BENCHMARKS == 'true'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -74,6 +74,7 @@ type framedConn struct {
 
 	compressed bytes.Buffer
 	deflater   *flate.Writer
+	writeFrame []byte
 
 	// After two consecutive incompressible large frames, sample only
 	// every eighth frame until a worthwhile compression ratio returns.
@@ -180,10 +181,11 @@ func (c *framedConn) Write(p []byte) (int, error) {
 		var header [8]byte
 		binary.BigEndian.PutUint32(header[:4], uint32(size))
 		binary.BigEndian.PutUint32(header[4:], uint32(len(wire)))
-		if err := writeRPCProbe(c.Conn, header[:]); err != nil {
-			return total, err
-		}
-		if err := writeRPCProbe(c.Conn, wire); err != nil {
+		// A single bounded, reusable frame avoids a separate TLS record for
+		// the header. The wire format and negotiated 64 KiB limit are unchanged.
+		c.writeFrame = append(c.writeFrame[:0], header[:]...)
+		c.writeFrame = append(c.writeFrame, wire...)
+		if err := writeRPCProbe(c.Conn, c.writeFrame); err != nil {
 			return total, err
 		}
 		if c.stats != nil {

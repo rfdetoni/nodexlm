@@ -3,7 +3,9 @@ package dashboard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
 )
@@ -110,4 +112,37 @@ func (m *Manager) recoverPrimary(ctx context.Context, model string) error {
 	slog.Warn("Recovering primary model from confirmed native RPC session loss", "model", current)
 	m.Unload()
 	return m.Load(ctx)
+}
+
+type rpcGuestLostError struct {
+	guests []string
+}
+
+func (e *rpcGuestLostError) Error() string { return fmt.Sprintf("guest_lost: %v", e.guests) }
+
+// Only confirmed relay loss can cancel a generation. A slow Guest or a long
+// prefill is not a failure. No response is replayed after cancellation.
+func watchRPCGeneration(ctx context.Context, nodes []string, baseline map[string]rpcmesh.TunnelStats, provider func() map[string]rpcmesh.TunnelStats, interval time.Duration) (context.Context, func()) {
+	watched, cancel := context.WithCancelCause(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watched.Done():
+				return
+			case <-ticker.C:
+				if lost := lostRPCGuests(nodes, baseline, provider(), true); len(lost) > 0 {
+					cancel(&rpcGuestLostError{guests: lost})
+					return
+				}
+			}
+		}
+	}()
+	return watched, func() {
+		cancel(nil)
+		<-stopped
+	}
 }

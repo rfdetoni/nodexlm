@@ -1,8 +1,11 @@
 package dashboard
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
 )
@@ -35,5 +38,43 @@ func TestFilterRPCGuestsPreservesInput(t *testing.T) {
 	got := filterRPCGuests(input, map[string]bool{"a": true})
 	if len(got) != 1 || got[0].ID != "b" || input[0].ID != "a" {
 		t.Fatalf("filter changed input or selected excluded Guest: %v", got)
+	}
+}
+
+func TestWatchRPCGenerationCancelsConfirmedLoss(t *testing.T) {
+	baseline := map[string]rpcmesh.TunnelStats{"guest": {Epoch: 1, Connected: 2, Idle: 1}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	watched, stop := watchRPCGeneration(ctx, []string{"guest"}, baseline, func() map[string]rpcmesh.TunnelStats {
+		return map[string]rpcmesh.TunnelStats{"guest": {Epoch: 1, Connected: 1, Idle: 1}}
+	}, time.Millisecond)
+	defer stop()
+	<-watched.Done()
+	var loss *rpcGuestLostError
+	if !errors.As(context.Cause(watched), &loss) || !reflect.DeepEqual(loss.guests, []string{"guest"}) {
+		t.Fatalf("expected confirmed Guest loss, got %v", context.Cause(watched))
+	}
+}
+
+func TestWatchRPCGenerationLeavesHealthyIdleSession(t *testing.T) {
+	baseline := map[string]rpcmesh.TunnelStats{"guest": {Epoch: 1, Connected: 2, Idle: 1}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	checked := make(chan struct{}, 1)
+	watched, stop := watchRPCGeneration(ctx, []string{"guest"}, baseline, func() map[string]rpcmesh.TunnelStats {
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+		return baseline
+	}, time.Millisecond)
+	defer stop()
+	select {
+	case <-checked:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not check relay")
+	}
+	if watched.Err() != nil {
+		t.Fatal(watched.Err())
 	}
 }

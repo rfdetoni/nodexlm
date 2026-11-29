@@ -92,9 +92,17 @@ func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, 
 	start := time.Now()
 	if len(engine.RPCServers) > 0 && provider != nil && len(nodes) > 0 {
 		baseline := provider()
+		generationCtx, stopWatch := watchRPCGeneration(generationCtx, nodes, baseline, provider, 2*time.Second)
+		defer stopWatch()
 		var first map[string]rpcmesh.TunnelStats
 		generationCtx = context.WithValue(generationCtx, rpcPhaseSnapshotKey{}, func() { first = provider() })
 		err := generate(generationCtx, engine, req)
+		if err != nil {
+			var loss *rpcGuestLostError
+			if errors.As(context.Cause(generationCtx), &loss) {
+				err = loss
+			}
+		}
 		if err == nil {
 			after := provider()
 			traffic := m.recordRPCTraffic(req.Model, start, nodes, baseline, after, first)

@@ -46,29 +46,32 @@ func (e *Engine) GenerateStream(ctx context.Context, request protocol.ChatReques
 	}
 	scan := bufio.NewScanner(res.Body)
 	scan.Buffer(make([]byte, 4096), 1<<20)
-	var data []string
+	var frame []byte
 	send := func() (bool, error) {
-		if len(data) == 0 {
+		if frame == nil {
 			return false, nil
 		}
-		payload := strings.Join(data, "\n")
-		data = nil
-		if payload != "[DONE]" && !json.Valid([]byte(payload)) {
+		payload := frame[len("data: "):]
+		done := bytes.Equal(payload, []byte("[DONE]"))
+		if !done && !json.Valid(payload) {
 			return false, errors.New("invalid backend SSE JSON")
 		}
-		if err := emit([]byte("data: " + payload + "\n\n")); err != nil {
+		// The emitter may retain the slice. Never reuse an emitted frame.
+		out := append(frame, '\n', '\n')
+		frame = nil
+		if err := emit(out); err != nil {
 			return false, err
 		}
-		return payload == "[DONE]", nil
+		return done, nil
 	}
 	size := 0
 	for scan.Scan() {
-		line := scan.Text()
+		line := scan.Bytes()
 		size += len(line)
 		if size > 1<<20 {
 			return errors.New("backend SSE event too large")
 		}
-		if line == "" {
+		if len(line) == 0 {
 			done, err := send()
 			if err != nil {
 				return err
@@ -79,8 +82,13 @@ func (e *Engine) GenerateStream(ctx context.Context, request protocol.ChatReques
 			size = 0
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		if bytes.HasPrefix(line, []byte("data:")) {
+			if frame == nil {
+				frame = append([]byte(nil), "data: "...)
+			} else {
+				frame = append(frame, '\n')
+			}
+			frame = append(frame, bytes.TrimPrefix(line[len("data:"):], []byte(" "))...)
 		}
 	}
 	if err := scan.Err(); err != nil {

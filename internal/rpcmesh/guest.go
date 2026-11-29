@@ -57,6 +57,7 @@ func Connect(ctx context.Context, client *netclient.Client, rpcAddress string) e
 	if err != nil {
 		return err
 	}
+	configureTunnelKeepAlive(raw)
 	secured := tls.Client(raw, cfg)
 	// Bound TLS negotiation independently of the long-lived tunnel context.
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, 5*time.Second)

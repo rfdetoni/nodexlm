@@ -37,3 +37,6 @@ jobs:
       - name: Static analysis (scheduled or requested)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: go vet ./...
+      - name: Fuzz RPC framing (scheduled or requested)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: go test ./internal/rpcmesh -run '^$' -fuzz '^FuzzFramedRPCRead$' -fuzztime 60s -parallel 2

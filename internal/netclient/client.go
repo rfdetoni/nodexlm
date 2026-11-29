@@ -115,6 +115,8 @@ func (c *Client) UsePinnedCertificate(hexDigest string) error {
 		return errors.New("unsupported transport")
 	}
 	t.Proxy = nil // Paired LAN nodes must connect directly without a proxy.
+	t.MaxIdleConns = 8
+	t.MaxIdleConnsPerHost = 8
 	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {

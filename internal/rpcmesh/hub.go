@@ -136,6 +136,7 @@ func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID 
 	}
 	// A capability belongs to this authenticated CONNECT, not to a stale
 	// heartbeat or another tunnel from the same Guest.
+	configureTunnelKeepAlive(conn)
 	conn = negotiateTunnel(conn, r.Header.Get("X-Nodex-RPC-Capabilities"))
 	item.track(conn)
 	_ = conn.SetDeadline(time.Time{})
@@ -302,7 +303,10 @@ func (r *relay) accept() {
 			}
 			// Tell the guest to dial its loopback-only native rpc-server.
 			marker := nativeTunnelMarker(guest, rpcCompressionEnabled(r.trellis))
-			if _, err := guest.Write([]byte{marker}); err != nil {
+			_ = guest.SetWriteDeadline(time.Now().Add(rpcWriteTimeout))
+			_, err := guest.Write([]byte{marker})
+			_ = guest.SetWriteDeadline(time.Time{})
+			if err != nil {
 				upstream.Close()
 				r.finish(guest)
 				return
@@ -371,9 +375,9 @@ func bridgeTracked(a, b net.Conn, stats *relay) {
 	done := make(chan struct{}, 2)
 	pump := func(dst, src net.Conn, toGuest bool) {
 		buffer := rpcCopyBuffers.Get().(*[]byte)
-		var out io.Writer = dst
+		var out io.Writer = stallBoundWriter{conn: dst, timeout: rpcWriteTimeout}
 		if stats != nil {
-			out = relayWriter{Writer: dst, relay: stats, toGuest: toGuest}
+			out = relayWriter{Writer: out, relay: stats, toGuest: toGuest}
 		}
 		_, _ = io.CopyBuffer(out, src, *buffer)
 		rpcCopyBuffers.Put(buffer)
