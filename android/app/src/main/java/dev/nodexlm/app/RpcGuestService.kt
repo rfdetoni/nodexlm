@@ -84,6 +84,8 @@ class RpcGuestService : Service() {
     @Volatile private var expandTunnels: (() -> Unit)? = null
     @Volatile private var rustStarted = false
     @Volatile private var nativeStarted = false
+    @Volatile private var trellisWorker: TrellisAndroidWorker? = null
+    @Volatile private var runtimeEngine = "llama.cpp"
     private fun activeClaims(): Long = if (rustStarted) NativeRustRpc.claimed() else claimedNativeRelays.get()
     private val stopping = AtomicBoolean(false)
     private val draining = AtomicBoolean(false)
@@ -106,6 +108,8 @@ class RpcGuestService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
             HostManagedUpdate.cancelResume(this)
+            // A manual stop must cancel Android redelivery even during a switch.
+            if (stopping.get()) stopSelf()
             shutdown("stopped", "manual")
             return START_NOT_STICKY
         }
@@ -164,7 +168,10 @@ class RpcGuestService : Service() {
                 // native backends, allocating RPC memory or opening tunnels.
                 while (running.get()) {
                     val directive = HostRuntimePolicy.preflight(this, endpoint, node, token, name, cert)
-                    if (!directive.optBoolean("update_required", false)) break
+                    if (!directive.optBoolean("update_required", false)) {
+                        runtimeEngine = directive.getString("verified_engine")
+                        break
+                    }
                     HostManagedUpdate.tick(this, directive, true)
                     sleepWhileRunning(15_000L)
                 }
@@ -174,8 +181,17 @@ class RpcGuestService : Service() {
                 }
                 val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
                 val requestedThreads = energy.getInt("rpc_threads", 0)
-                val threads = if (requestedThreads == 0) NativeRpc.recommendedThreads(cores)
-                              else requestedThreads.coerceIn(1, minOf(8, cores))
+                val threads = if (requestedThreads == 0) {
+                    if (runtimeEngine == "trellis") (cores / 2).coerceIn(1, 8) else NativeRpc.recommendedThreads(cores)
+                } else requestedThreads.coerceIn(1, minOf(8, cores))
+                if (runtimeEngine == "trellis") {
+                    val worker = TrellisAndroidWorker(this, rpcSocket)
+                    trellisWorker = worker
+                    worker.start(threads)
+                    awaitNativeRPC()
+                    worker.verify()
+                    check(running.get()) { "Guest stopped during Trellis preflight" }
+                } else {
                 val cachePath = runCatching {
                     RpcWeightCache.prepare(cacheDir, cert, node, token, NativeRpc.VERSION,
                         intent.getBooleanExtra(EXTRA_WEIGHT_CACHE, false))?.absolutePath.orEmpty()
@@ -189,10 +205,12 @@ class RpcGuestService : Service() {
                 check(message.isEmpty()) { message }
                 nativeStarted = true
                 awaitNativeRPC()
+                }
                 recordGuestEvent("ready")
-                Log.i(LOG, "Native GGML RPC socket ready; requested=$mode, selected=${NativeRpc.selectedBackends()}, threads=$threads")
+                Log.i(LOG, "Native GGML RPC socket ready; engine=$runtimeEngine, requested=$mode, selected=${if (trellisWorker != null) "cpu" else NativeRpc.selectedBackends()}, threads=$threads")
                 // Publish the actual initialized topology before opening tunnels.
                 sendHeartbeat(endpoint, node, token, name, mode, sslContext, cert)
+                if (!running.get()) return@thread
                 // Share measured Vulkan heap counters; on mobile GPUs memory can
                 // be shared with RAM and must never be counted twice by the Host.
                 thread(name = "nodexlm-rpc-heartbeat", isDaemon = true) {
@@ -284,7 +302,7 @@ class RpcGuestService : Service() {
                 // After startup the detached GGML thread may still exit.
                 // Do not keep publishing heartbeat or reconnecting to a dead worker.
                 while (running.get()) {
-                    check(NativeRpc.isRunning()) { "Native GGML RPC server exited unexpectedly" }
+                    check(trellisWorker?.isAlive() ?: NativeRpc.isRunning()) { "Native GGML RPC server exited unexpectedly" }
                     if (rustStarted) check(NativeRustRpc.isRunning()) {
                         NativeRustRpc.failure().ifBlank { "Rust RPC transport stopped unexpectedly" }
                     }
@@ -349,7 +367,10 @@ class RpcGuestService : Service() {
                         .setContentText(reason).setStyle(Notification.BigTextStyle().bigText(reason)).build())
             }
         }
-        return START_NOT_STICKY
+        // The system redelivers the existing user-started foreground service
+        // after a deliberate :rpc process replacement. Explicit stops still
+        // call stopSelf and must not be redelivered.
+        return if (BuildConfig.TRELLIS_ANDROID_ENABLED) START_REDELIVER_INTENT else START_NOT_STICKY
     }
 
     private fun logPreviousLowMemoryExit() {
@@ -488,7 +509,8 @@ class RpcGuestService : Service() {
             batteryStatus == BatteryManager.BATTERY_STATUS_FULL
         // Advertise the native device order, not requested mode: Auto can
         // fall back from Vulkan to CPU after backend initialization.
-        val selected = NativeRpc.selectedBackends()
+        val trellis = runtimeEngine == "trellis"
+        val selected = if (trellis) "cpu" else NativeRpc.selectedBackends()
         val rpcDevices = when (selected) {
             "cpu-vulkan" -> JSONArray().put("gpu").put("cpu")
             "vulkan" -> JSONArray().put("gpu")
@@ -502,7 +524,7 @@ class RpcGuestService : Service() {
             .put("unavailable_reason", if (draining.get()) drainReason else "")
             .put("name", name.take(80))
             .put("platform", "android")
-            .put("architecture", Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+            .put("architecture", if (Process.is64Bit()) "arm64-v8a" else "armeabi-v7a")
             .put("cpu_count", Runtime.getRuntime().availableProcessors())
             .put("peer_pub_key", PeerModelCache.publicKeyHex(this))
             .put("ram_bytes", memory.totalMem)
@@ -540,11 +562,12 @@ class RpcGuestService : Service() {
             .put("runtime", JSONObject()
                 .put("engine", "ggml-rpc-" + selected)
                 .put("rpc_devices", rpcDevices)
-                .put("version", NativeRpc.VERSION)
-                .put("rpc_source_commit", BuildConfig.LLAMA_SOURCE_COMMIT)
-                .put("rpc_protocol_major", BuildConfig.LLAMA_RPC_MAJOR)
-                .put("rpc_protocol_minor", BuildConfig.LLAMA_RPC_MINOR)
-                .put("rpc_protocol_patch", BuildConfig.LLAMA_RPC_PATCH)
+                .put("version", if (trellis) TrellisAndroidWorker.RELEASE else NativeRpc.VERSION)
+                .put("rpc_source_commit", if (trellis) TrellisAndroidWorker.SOURCE else BuildConfig.LLAMA_SOURCE_COMMIT)
+                .put("rpc_protocol_major", if (trellis) 10 else BuildConfig.LLAMA_RPC_MAJOR)
+                .put("rpc_protocol_minor", if (trellis) 0 else BuildConfig.LLAMA_RPC_MINOR)
+                .put("rpc_protocol_patch", if (trellis) 3 else BuildConfig.LLAMA_RPC_PATCH)
+                .put("trellis_android_candidate", TrellisAndroidWorker.available(this))
                 .put("installed", true)
                 .put("benchmark", true)
                 .put("reconnect_failures", if (rustStarted) NativeRustRpc.failures() else reconnectFailures.get())
@@ -592,9 +615,14 @@ class RpcGuestService : Service() {
             }
             val response = connection.inputStream.use { HostRuntimePolicy.readBounded(it) }
             val directive = JSONObject(response)
-            HostRuntimePolicy.verifyResponse(this, node, directive)
+            val engine = HostRuntimePolicy.verifyResponse(this, node, directive)
             if (directive.optBoolean("update_required", false)) {
                 HostManagedUpdate.tick(this, directive, activeClaims() == 0L)
+            } else if (engine != runtimeEngine && running.get()) {
+                // The signed Host transition removes old tunnels before
+                // admitting the new ABI. Do not share native symbols or
+                // reuse tensors across the two revisions.
+                shutdown("stopped", "runtime_switch", restart = true)
             }
         } finally { connection.disconnect() }
     }
@@ -831,7 +859,7 @@ class RpcGuestService : Service() {
         RuntimeLogs.append(this, RuntimeRole.GUEST, level, event)
     }
 
-    private fun shutdown(state: String = "stopped", reason: String = "service") {
+    private fun shutdown(state: String = "stopped", reason: String = "service", restart: Boolean = false) {
         if (!stopping.compareAndSet(false, true)) return
         recordGuestEvent(state, reason)
         diagnostics.shutdownNow()
@@ -849,11 +877,14 @@ class RpcGuestService : Service() {
             wifiLock = null
         }
         try { if (cpuLock?.isHeld == true) cpuLock?.release() } catch (_: Exception) {}
-        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-        stopSelf()
+        if (!restart) {
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+            stopSelf()
+        }
         // Join after closing transport sockets. The isolated process remains
         // a bounded fallback for a stalled native graph or Vulkan driver.
         thread(name = "nodexlm-rpc-exit", isDaemon = true) {
+            trellisWorker?.close()
             if (nativeStarted) {
                 val joined = runCatching { NativeRpc.stopAndJoin(1500) }.getOrDefault(false)
                 Log.i(LOG, "Native RPC cooperative shutdown completed=$joined")

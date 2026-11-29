@@ -36,3 +36,24 @@ func TestTrellisPolicyIsDesktopOnly(t *testing.T) {
 		t.Fatalf("stock policy was not restored: %+v", p)
 	}
 }
+
+func TestTrellisAndroidRequiresCandidateAndOptIn(t *testing.T) {
+	d := protocol.Device{Platform: "android", Architecture: "arm64-v8a"}
+	t.Setenv("NODEXLM_EXPERIMENTAL_TRELLIS_ANDROID", "1")
+	if trellisEligible(d) {
+		t.Fatal("stock APK admitted as Trellis candidate")
+	}
+	d.Runtime.TrellisAndroidCandidate = true
+	if !trellisEligible(d) {
+		t.Fatal("explicit Android CPU candidate excluded")
+	}
+	d.Architecture = "x86_64"
+	if trellisEligible(d) {
+		t.Fatal("unsupported Android ABI admitted")
+	}
+	d.Architecture = "armeabi-v7a"
+	t.Setenv("NODEXLM_EXPERIMENTAL_TRELLIS_ANDROID", "0")
+	if trellisEligible(d) {
+		t.Fatal("candidate admitted without Host opt-in")
+	}
+}

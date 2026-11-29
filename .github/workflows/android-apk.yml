@@ -302,11 +302,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           gradle --no-daemon --max-workers=2 \
             -PnodexVersionName='${{ steps.version.outputs.name }}' \
             -PnodexVersionCode='${{ steps.version.outputs.code }}' \
             -PnodexRustRpc='true' \
             -PnodexKleidiAi='true' \
+            -PnodexTrellis=true \
             :app:assembleDebug
 
       - name: Verify debug APK and native library
@@ -318,7 +320,7 @@ jobs:
           test -s "$apk"
           apk_entries="$(unzip -Z1 "$apk")"
           for abi in armeabi-v7a arm64-v8a; do
-            for lib in libnodexlm.so libnodexlm_rpc.so libdjl_tokenizer.so libonnxruntime.so libonnxruntime4j_jni.so; do
+            for lib in libnodexlm.so libnodexlm_rpc.so libdjl_tokenizer.so libonnxruntime.so libonnxruntime4j_jni.so libnodexlm_trellis_worker.so libnodexlm_trellis_selftest.so; do
               grep -Fqx "lib/${abi}/${lib}" <<< "$apk_entries" || { echo "::error::Missing $abi/$lib"; exit 1; }
             done
           done

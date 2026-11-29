@@ -7,7 +7,7 @@ if [[ $# != 1 ]]; then
 fi
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 revision=dc5521842f7991ceae73139f9d242d8f877e12d4
-ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
+ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/ndk/27.2.12479018}}
 if [[ -z "$ndk" || ! -f "$ndk/build/cmake/android.toolchain.cmake" ]]; then
   echo 'Android NDK 27.2.12479018 required (ANDROID_NDK_HOME)' >&2
   exit 2
@@ -30,16 +30,43 @@ test "$(git -C "$work/src" rev-parse HEAD)" = "$revision"
 patch="$repo/internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch"
 git -C "$work/src" apply --check "$patch"
 git -C "$work/src" apply "$patch"
+unix_patch="$repo/internal/llamaruntime/patches/trellis-android-unix.patch"
+git -C "$work/src" apply --check "$unix_patch"
+git -C "$work/src" apply "$unix_patch"
 cp "$repo/internal/llamaruntime/testdata/trellis-rpc-tensors.cpp" "$work/project/selftest.cpp"
+cat > "$work/project/entry.cpp" <<'CPP'
+#include <cerrno>
+#include <cstdlib>
+#include <csignal>
+#include <sys/prctl.h>
+#include <unistd.h>
+int NODEXLM_ENTRY(int argc, char ** argv);
+int main(int argc, char ** argv) {
+    // A killed Android :rpc process must not leave a native worker holding RAM.
+    const char * expected = std::getenv("NODEXLM_PARENT_PID");
+    char * end = nullptr;
+    errno = 0;
+    const long parent = expected ? std::strtol(expected, &end, 10) : -1;
+    if (errno || !end || *end || parent <= 1 || parent != getppid() ||
+        prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || parent != getppid()) {
+        return 125;
+    }
+    return NODEXLM_ENTRY(argc, argv);
+}
+CPP
 cat > "$work/project/CMakeLists.txt" <<'CMAKE'
 cmake_minimum_required(VERSION 3.22)
 project(nodexlm_trellis_android LANGUAGES C CXX)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_subdirectory("${TRELLIS_SOURCE}/ggml" ggml)
-add_executable(ggml-rpc-server "${TRELLIS_SOURCE}/tools/rpc/rpc-server.cpp")
+set_source_files_properties("${TRELLIS_SOURCE}/tools/rpc/rpc-server.cpp" PROPERTIES COMPILE_DEFINITIONS "main=nodexlm_worker_main")
+set_source_files_properties(selftest.cpp PROPERTIES COMPILE_DEFINITIONS "main=nodexlm_selftest_main")
+add_executable(ggml-rpc-server "${TRELLIS_SOURCE}/tools/rpc/rpc-server.cpp" entry.cpp)
+target_compile_definitions(ggml-rpc-server PRIVATE NODEXLM_ENTRY=nodexlm_worker_main)
 target_link_libraries(ggml-rpc-server PRIVATE ggml ggml-rpc)
 target_compile_features(ggml-rpc-server PRIVATE cxx_std_17)
-add_executable(nodexlm-trellis-rpc-tensors selftest.cpp)
+add_executable(nodexlm-trellis-rpc-tensors selftest.cpp entry.cpp)
+target_compile_definitions(nodexlm-trellis-rpc-tensors PRIVATE NODEXLM_ENTRY=nodexlm_selftest_main)
 target_link_libraries(nodexlm-trellis-rpc-tensors PRIVATE ggml ggml-rpc)
 target_compile_features(nodexlm-trellis-rpc-tensors PRIVATE cxx_std_17)
 CMAKE

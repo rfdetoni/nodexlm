@@ -21,27 +21,29 @@ type RuntimeDescriptor struct {
 	Name     string `json:"name"`
 	Mode     string `json:"mode"`
 	Protocol string `json:"protocol"`
+	Provisioning string `json:"provisioning"`
+	TensorRPC bool `json:"tensor_rpc"`
 }
 
 func RuntimeRegistry() []RuntimeDescriptor {
 	return []RuntimeDescriptor{
-		{"llama.cpp", "llama.cpp", "managed / tensor-rpc", "gguf"},
-		{"trellis", "Strix / Agention Trellis", "managed Host / experimental desktop CPU tensor-rpc", "gguf"},
-		{"mistralrs", "mistral.rs", "managed host / whole-model worker", "openai"},
-		{"ollama", "Ollama", "whole-model worker", "openai"},
-		{"vllm", "vLLM", "whole-model worker", "openai"},
-		{"sglang", "SGLang", "whole-model worker", "openai"},
-		{"mlx-lm", "MLX-LM", "whole-model worker", "openai"},
-		{"litertlm", "LiteRT-LM", "whole-model worker", "openai"},
-		{"ik_llama.cpp", "ik_llama.cpp", "whole-model worker", "openai"},
-		{"llamafile", "llamafile", "whole-model worker", "openai"},
-		{"koboldcpp", "KoboldCpp", "whole-model worker", "openai"},
-		{"lmstudio", "LM Studio", "whole-model worker", "openai"},
-		{"tabbyapi", "TabbyAPI", "whole-model worker", "openai"},
-		{"tgi", "Text Generation Inference", "whole-model worker", "openai"},
-		{"tensorrt-llm", "TensorRT-LLM", "whole-model worker", "openai"},
-		{"openvino", "OpenVINO Model Server", "whole-model worker", "openai"},
-		{"openai", "Other local OpenAI-compatible server", "whole-model worker", "openai"},
+		{"llama.cpp", "llama.cpp", "managed / tensor-rpc", "gguf", "pinned-managed", true},
+		{"trellis", "Strix / Agention Trellis", "managed Host / experimental matched tensor-rpc", "gguf", "pinned-managed-experimental", true},
+		{"mistralrs", "mistral.rs", "managed host / whole-model worker", "openai", "operator-installed-experimental", false},
+		{"ollama", "Ollama", "whole-model worker", "openai", "operator-endpoint", false},
+		{"vllm", "vLLM", "whole-model worker", "openai", "operator-endpoint", false},
+		{"sglang", "SGLang", "whole-model worker", "openai", "operator-endpoint", false},
+		{"mlx-lm", "MLX-LM", "whole-model worker", "openai", "operator-endpoint", false},
+		{"litertlm", "LiteRT-LM", "whole-model worker", "openai", "operator-endpoint", false},
+		{"ik_llama.cpp", "ik_llama.cpp", "whole-model worker", "openai", "operator-endpoint", false},
+		{"llamafile", "llamafile", "whole-model worker", "openai", "operator-endpoint", false},
+		{"koboldcpp", "KoboldCpp", "whole-model worker", "openai", "operator-endpoint", false},
+		{"lmstudio", "LM Studio", "whole-model worker", "openai", "operator-endpoint", false},
+		{"tabbyapi", "TabbyAPI", "whole-model worker", "openai", "operator-endpoint", false},
+		{"tgi", "Text Generation Inference", "whole-model worker", "openai", "operator-endpoint", false},
+		{"tensorrt-llm", "TensorRT-LLM", "whole-model worker", "openai", "operator-endpoint", false},
+		{"openvino", "OpenVINO Model Server", "whole-model worker", "openai", "operator-endpoint", false},
+		{"openai", "Other local OpenAI-compatible server", "whole-model worker", "openai", "operator-endpoint", false},
 	}
 }
 

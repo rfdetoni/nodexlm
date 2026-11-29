@@ -2,7 +2,6 @@
 package dev.nodexlm.app
 
 import android.content.Context
-import android.os.Build
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.json.JSONObject
@@ -59,7 +58,7 @@ internal object HostRuntimePolicy {
     // Call only after the enrolled TLS certificate and node credentials
     // have authenticated the response. Never accept a replacement authority.
     @Synchronized
-    fun verifyResponse(context: Context, node: String, response: JSONObject) {
+    fun verifyResponse(context: Context, node: String, response: JSONObject): String {
         try {
             val required = response.optString("required_build_commit")
             val envelope = response.optJSONObject("runtime_policy")
@@ -67,7 +66,7 @@ internal object HostRuntimePolicy {
                 require(required.isEmpty() && BuildConfig.NODEX_BUILD_COMMIT.isEmpty()) {
                     "Release Host runtime policy missing"
                 }
-                return
+                return "llama.cpp"
             }
             require(hex40.matches(required))
             val prefs = context.getSharedPreferences("nodexlm", Context.MODE_PRIVATE)
@@ -83,18 +82,27 @@ internal object HostRuntimePolicy {
             require(p.getString("host_build_commit") == required)
             val needsUpdate = required != BuildConfig.NODEX_BUILD_COMMIT
             require(response.optBoolean("update_required", false) == needsUpdate)
+            val engine = p.getString("engine")
             if (!needsUpdate) {
-                require(p.getString("engine") == "llama.cpp" &&
+                val stock = engine == "llama.cpp" &&
                     p.getString("source_commit") == BuildConfig.LLAMA_SOURCE_COMMIT &&
                     p.getString("release") == BuildConfig.LLAMA_RPC_RELEASE &&
                     p.getInt("rpc_major") == BuildConfig.LLAMA_RPC_MAJOR &&
                     p.getInt("rpc_minor") == BuildConfig.LLAMA_RPC_MINOR &&
-                    p.getInt("rpc_patch") == BuildConfig.LLAMA_RPC_PATCH) { "Incompatible native runtime policy" }
+                    p.getInt("rpc_patch") == BuildConfig.LLAMA_RPC_PATCH
+                val trellis = engine == "trellis" && TrellisAndroidWorker.available(context) &&
+                    !p.optBoolean("experimental_gpu") &&
+                    p.getString("source_commit") == TrellisAndroidWorker.SOURCE &&
+                    p.getString("release") == TrellisAndroidWorker.RELEASE &&
+                    p.getInt("rpc_major") == 10 && p.getInt("rpc_minor") == 0 &&
+                    p.getInt("rpc_patch") == 3
+                require(stock || trellis) { "Incompatible native runtime policy" }
             }
             if (bootstrap) {
                 check(prefs.edit().putString("runtime_authority_key", key)
                     .putString("runtime_cluster_id", cluster).putLong("runtime_cluster_epoch", epoch).commit())
             }
+            return if (needsUpdate) "update" else engine
         } catch (e: Exception) {
             throw SecurityException("Host runtime policy validation failed", e)
         }
@@ -103,10 +111,11 @@ internal object HostRuntimePolicy {
     fun preflight(context: Context, endpoint: String, node: String, token: String,
                   name: String, cert: ByteArray): JSONObject {
         val device = JSONObject().put("name", name.take(80)).put("platform", "android")
-            .put("architecture", Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+            .put("architecture", if (android.os.Process.is64Bit()) "arm64-v8a" else "armeabi-v7a")
             .put("cpu_count", Runtime.getRuntime().availableProcessors())
             .put("build_commit", BuildConfig.NODEX_BUILD_COMMIT)
             .put("app_version", BuildConfig.VERSION_NAME)
+            .put("runtime", JSONObject().put("trellis_android_candidate", TrellisAndroidWorker.available(context)))
         val c = URL(endpoint.trimEnd('/') + "/v1/nodes/heartbeat").openConnection() as HttpsURLConnection
         try {
             PinnedHostTls.configure(c, cert)
@@ -121,8 +130,8 @@ internal object HostRuntimePolicy {
             c.outputStream.use { it.write(device.toString().toByteArray(Charsets.UTF_8)) }
             check(c.responseCode == 200) { "Host preflight HTTP ${c.responseCode}" }
             val response = JSONObject(c.inputStream.use(::readBounded))
-            verifyResponse(context, node, response)
-            return response
+            val engine = verifyResponse(context, node, response)
+            return response.put("verified_engine", engine)
         } finally {
             c.disconnect()
         }

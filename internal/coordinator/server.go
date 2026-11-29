@@ -834,8 +834,8 @@ func (s *Server) rpcTunnel(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, "RPC Guest draining")
 		return
 	}
-	trellis := trellisDesktop(n.device) && s.trellisRPC
-	if trellis && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") != "1" && slices.Contains(n.device.Runtime.RPCDevices, "gpu") {
+	trellis := trellisEligible(n.device) && s.trellisRPC
+	if trellis && (!trellisDesktop(n.device) || os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") != "1") && slices.Contains(n.device.Runtime.RPCDevices, "gpu") {
 		fail(w, http.StatusServiceUnavailable, "Trellis GPU policy disabled")
 		return
 	}

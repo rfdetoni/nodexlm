@@ -99,9 +99,9 @@ The plan previews currently ready Trellis workers without switching their
 runtime. CPU-only planning excludes VRAM; the experimental Host GPU path never
 credits unverified GPU memory as additional capacity. It requires exact block
 sizes and known KV metadata, so unsupported/missing telemetry retains CPU.
-Android ARM64/ARMv7 native Trellis is not enabled by these changes.
+Android ARM64/ARMv7 remains experimental and is not enabled in normal releases.
 
-## Android CPU candidate build (not APK support)
+## Experimental Android CPU candidate APK
 
 The pinned fork originally serialized native size_t directly as the RPC
 response length. This is incorrect on ARMv7, where size_t is 32-bit and the
@@ -116,8 +116,18 @@ On Linux with Android NDK 27.2.12479018, CMake and Git installed:
 
 The separate Trellis workflow compiles ARM64 and ARMv7 workers and six-format
 graph test binaries, verifies ELF architecture, and retains a checksum-bearing
-archive for lab tests. No Android candidate is advertised or admitted through
-the signed runtime policy yet. Cross-compilation alone does not establish
-kernel correctness, wire interoperability, Android process lifecycle, thermal
-behavior, or mixed-device inference. Physical tests, APK packaging and safe
-runtime switching remain required.
+archive for lab tests. The PR debug APK includes the two native executables for
+each ABI; normal release builds remain stock unless explicitly built with
+`-PnodexTrellis=true`. The released Host must opt into both
+`NODEXLM_EXPERIMENTAL_TRELLIS_RPC=1` and
+`NODEXLM_EXPERIMENTAL_TRELLIS_ANDROID=1`.
+The candidate is CPU-only, uses an app-private filesystem Unix socket with TCP
+disabled in its native transport, and must pass all six quantized graph
+self-tests before advertising ABI 10.0.3. It is tied to the lifetime of the
+isolated :rpc process. A signed policy transition requests service redelivery
+with the existing enrollment; a manual stop cancels redelivery.
+There is no claim that Android will always redeliver a foreground service
+under OEM power or process restrictions. Cross-compilation and APK packaging
+do not establish kernel correctness, wire interoperability, Android process
+lifecycle, thermal behavior or mixed-device inference. Real-device acceptance
+remains required before enabling this candidate by default.

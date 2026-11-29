@@ -30,9 +30,9 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		IssuedAt:        now.Unix(),
 		ExpiresAt:       now.Add(2 * time.Minute).Unix(),
 	}
-	if n := s.nodes[id]; s.trellisRPC && n != nil && trellisDesktop(n.device) {
+	if n := s.nodes[id]; s.trellisRPC && n != nil && trellisEligible(n.device) {
 		p.Engine = "trellis"
-		p.ExperimentalGPU = os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") == "1"
+		p.ExperimentalGPU = trellisDesktop(n.device) && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") == "1"
 		p.SourceCommit = llamaruntime.TrellisSourceCommit
 		p.Release = llamaruntime.TrellisRPCRelease
 		p.RPCMajor, p.RPCMinor, p.RPCPatch = 10, 0, 3
@@ -49,13 +49,21 @@ func trellisDesktop(d protocol.Device) bool {
 	return d.Platform == "linux" || d.Platform == "windows" || d.Platform == "darwin"
 }
 
+func trellisEligible(d protocol.Device) bool {
+	if trellisDesktop(d) {
+		return true
+	}
+	return d.Platform == "android" && (d.Architecture == "arm64-v8a" || d.Architecture == "armeabi-v7a") &&
+		d.Runtime.TrellisAndroidCandidate && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_ANDROID") == "1"
+}
+
 func trellisRuntimeMatches(cap protocol.RuntimeCapability) bool {
 	return cap.RPCSourceCommit == llamaruntime.TrellisSourceCommit &&
 		cap.RPCProtocolMajor == 10 && cap.RPCProtocolMinor == 0 && cap.RPCProtocolPatch == 3
 }
 
 // SetTrellisRPC is called only at a primary model transition, after the
-// previous process has stopped. Android/iOS keep their stock native runtime.
+// previous process has stopped. Android candidates require an explicit opt-in; iOS stays stock.
 func (s *Server) SetTrellisRPC(enabled bool) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -64,7 +72,7 @@ func (s *Server) SetTrellisRPC(enabled bool) int {
 	s.trellisRPC = enabled
 	count := 0
 	for id, n := range s.nodes {
-		if !trellisDesktop(n.device) {
+		if !trellisEligible(n.device) {
 			continue
 		}
 		cap := n.device.Runtime

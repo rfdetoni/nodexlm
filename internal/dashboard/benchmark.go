@@ -79,6 +79,7 @@ func (m *Manager) benchmarkSeriesDuration(ctx context.Context, model, nodeID str
 	if closed {
 		return nil, errors.New("manager closed")
 	}
+	benchmarkPhase(ctx, "inspect", "")
 	// Inspect once before switching the cluster's signed runtime policy.
 	path, err := modelPath(m.modelDir, model)
 	if err != nil {

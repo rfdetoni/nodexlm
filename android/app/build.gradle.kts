@@ -2,6 +2,9 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+val trellisEnabled = providers.gradleProperty("nodexTrellis").map { it == "true" }.orElse(false).get()
+val trellisCandidate = layout.buildDirectory.dir("generated/trellisCandidate")
+val trellisOutput = layout.buildDirectory.dir("generated/trellis/jniLibs")
 val hostEnabled = providers.gradleProperty("nodexHost").map { it == "true" }.orElse(false).get()
 val hostOutput = layout.buildDirectory.dir("generated/androidHost/jniLibs")
 val liteRTEnabled = providers.gradleProperty("nodexLiteRT").map { it == "true" }.orElse(false).get()
@@ -26,6 +29,7 @@ android {
     compileSdk = 35
     ndkVersion = "27.2.12479018"
     defaultConfig {
+        buildConfigField("boolean", "TRELLIS_ANDROID_ENABLED", trellisEnabled.toString())
         buildConfigField("boolean", "RUST_RPC_ENABLED", rustRpcEnabled.toString())
         buildConfigField("boolean", "LITERT_ENABLED", liteRTEnabled.toString())
         buildConfigField("boolean", "HOST_ENABLED", hostEnabled.toString())
@@ -70,7 +74,11 @@ android {
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
-    packaging { jniLibs { useLegacyPackaging = hostEnabled } }
+    packaging { jniLibs {
+        useLegacyPackaging = hostEnabled || trellisEnabled
+        if (trellisEnabled) keepDebugSymbols += setOf("**/libnodexlm_trellis_worker.so", "**/libnodexlm_trellis_selftest.so")
+    } }
+    if (trellisEnabled) sourceSets.getByName("main").jniLibs.srcDir(trellisOutput)
     if (hostEnabled) sourceSets.getByName("main").jniLibs.srcDir(hostOutput)
     if (rustRpcEnabled) sourceSets.getByName("main").jniLibs.srcDir(rustRpcOutput)
     sourceSets.getByName("main").java.srcDir(if (liteRTEnabled) "src/litert/java" else "src/standard/java")
@@ -132,5 +140,35 @@ if (hostEnabled) {
     tasks.named("preBuild") { dependsOn(prepareHost) }
     tasks.configureEach {
         if (name.startsWith("merge") && (name.endsWith("NativeLibs") || name.endsWith("JniLibFolders"))) dependsOn(prepareHost)
+    }
+}
+
+if (trellisEnabled) {
+    val buildTrellisCandidate by tasks.registering(Exec::class) {
+        inputs.files(
+            file("../../scripts/build-android-trellis-candidate.sh"),
+            file("../../internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch"),
+            file("../../internal/llamaruntime/patches/trellis-android-unix.patch"),
+            file("../../internal/llamaruntime/testdata/trellis-rpc-tensors.cpp")
+        )
+        outputs.dir(trellisCandidate)
+        doFirst {
+            project.delete(trellisCandidate.get().asFile)
+        }
+        commandLine("bash", file("../../scripts/build-android-trellis-candidate.sh").absolutePath,
+            trellisCandidate.get().asFile.absolutePath)
+    }
+    val prepareTrellis by tasks.registering(Sync::class) {
+        dependsOn(buildTrellisCandidate)
+        from(trellisCandidate) {
+            include("*/ggml-rpc-server", "*/nodexlm-trellis-rpc-tensors")
+            rename("ggml-rpc-server", "libnodexlm_trellis_worker.so")
+            rename("nodexlm-trellis-rpc-tensors", "libnodexlm_trellis_selftest.so")
+        }
+        into(trellisOutput)
+    }
+    tasks.named("preBuild") { dependsOn(prepareTrellis) }
+    tasks.configureEach {
+        if (name.startsWith("merge") && (name.endsWith("NativeLibs") || name.endsWith("JniLibFolders"))) dependsOn(prepareTrellis)
     }
 }
