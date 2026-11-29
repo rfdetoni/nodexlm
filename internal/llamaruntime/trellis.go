@@ -40,8 +40,8 @@ func resolveTrellis(home, backend string, rpc bool) (string, error) {
 		if executable(filepath.Dir(path), "ggml-rpc-server") == "" {
 			return "", errors.New("Trellis RPC worker missing")
 		}
-		if backend != "cpu" && executable(filepath.Dir(path), trellisSelfTestBinary) == "" {
-			return "", errors.New("Trellis GPU candidate missing native graph test")
+		if executable(filepath.Dir(path), trellisSelfTestBinary) == "" {
+			return "", errors.New("Trellis RPC candidate missing native graph test")
 		}
 	} else if path == "" {
 		path = filepath.Join(home, "runtimes", "trellis", TrellisSourceCommit, backend, "bin", exe("llama-server"))
@@ -120,6 +120,15 @@ func ensureTrellis(ctx context.Context, home, backend string, rpc bool) (string,
 		cacheName += "-rpc-candidate"
 	}
 	dest := filepath.Join(root, cacheName)
+	unlock, err := lockRuntimeInstall(dest)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	// Recheck after acquiring the cross-process installation lock.
+	if binary, err := resolveTrellis(home, backend, rpc); err == nil {
+		return binary, nil
+	}
 	if _, err := os.Lstat(dest); err == nil {
 		// A corrupt or legacy unsealed cache must never be executed or
 		// deleted silently. Retain the old files for operator inspection.
@@ -172,10 +181,8 @@ func ensureTrellis(ctx context.Context, home, backend string, rpc bool) (string,
 	rpcFlag := "OFF"
 	if rpc {
 		rpcFlag = "ON"
-		if backend != "cpu" {
-			if err := addTrellisSelfTest(src); err != nil {
-				return "", err
-			}
+		if err := addTrellisSelfTest(src); err != nil {
+			return "", err
 		}
 	}
 	flags := []string{"-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DGGML_RPC=" + rpcFlag, "-DGGML_BACKEND_DL=OFF", "-DGGML_NATIVE=ON", "-DGGML_OPENMP=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF"}
@@ -191,10 +198,7 @@ func ensureTrellis(ctx context.Context, home, backend string, rpc bool) (string,
 	}
 	targets := []string{"--build", build, "--config", "Release", "--parallel", "2", "--target", "llama-server"}
 	if rpc {
-		targets = append(targets, "ggml-rpc-server")
-		if backend != "cpu" {
-			targets = append(targets, trellisSelfTestBinary)
-		}
+		targets = append(targets, "ggml-rpc-server", trellisSelfTestBinary)
 	}
 	if err := run("cmake", targets...); err != nil {
 		return "", err
@@ -220,7 +224,7 @@ func ensureTrellis(ctx context.Context, home, backend string, rpc bool) (string,
 	if rpc && executable(filepath.Dir(server), "ggml-rpc-server") == "" {
 		return "", errors.New("Trellis build did not produce RPC worker")
 	}
-	if rpc && backend != "cpu" && executable(filepath.Dir(server), trellisSelfTestBinary) == "" {
+	if rpc && executable(filepath.Dir(server), trellisSelfTestBinary) == "" {
 		return "", errors.New("Trellis build did not produce native graph test")
 	}
 	entries, err := os.ReadDir(filepath.Dir(server))

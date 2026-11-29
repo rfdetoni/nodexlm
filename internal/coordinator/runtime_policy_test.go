@@ -57,3 +57,21 @@ func TestTrellisAndroidRequiresCandidateAndOptIn(t *testing.T) {
 		t.Fatal("candidate admitted without Host opt-in")
 	}
 }
+
+func TestRPCIdentityChangeFencesSameSource(t *testing.T) {
+	base := protocol.RuntimeCapability{RPCSourceCommit: llamaruntime.TrellisSourceCommit,
+		RPCProtocolMajor: 10, RPCProtocolPatch: 3, RPCDevices: []string{"cpu"}}
+	if rpcIdentityChanged(base, base) {
+		t.Fatal("unchanged identity fenced")
+	}
+	changed := base
+	changed.RPCProtocolPatch = 2
+	if !rpcIdentityChanged(base, changed) {
+		t.Fatal("same-source ABI change was not fenced")
+	}
+	changed = base
+	changed.RPCDevices = []string{"gpu", "cpu"}
+	if !rpcIdentityChanged(base, changed) {
+		t.Fatal("same-source topology change was not fenced")
+	}
+}

@@ -498,6 +498,10 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if req.Runtime.Engine != "" {
+				if rpcIdentityChanged(n.device.Runtime, req.Runtime) {
+					s.rpcHub.Remove(id)
+				}
+				n.device.Runtime.TrellisAndroidCandidate = req.Runtime.TrellisAndroidCandidate
 				n.device.Runtime.Installed = req.Runtime.Installed
 				n.device.Runtime.Engine = req.Runtime.Engine
 				n.device.Runtime.Version = req.Runtime.Version
@@ -903,7 +907,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if profile.PeerPubKey == "" {
 		profile.PeerPubKey = n.device.PeerPubKey
 	}
-	if n.device.Runtime.RPCSourceCommit != "" && n.device.Runtime.RPCSourceCommit != profile.Runtime.RPCSourceCommit {
+	if rpcIdentityChanged(n.device.Runtime, profile.Runtime) {
 		// Never reuse an idle tunnel from an earlier native ABI.
 		s.rpcHub.Remove(id)
 	}

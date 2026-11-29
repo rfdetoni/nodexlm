@@ -25,16 +25,25 @@ func (m *Manager) microbenchPath(id string) string {
 }
 
 func (m *Manager) microbenchSample(id string) *rpcmesh.Microbenchmark {
+	return m.microbenchSampleRuntime(id, false)
+}
+
+func (m *Manager) microbenchSampleRuntime(id string, trellis bool) *rpcmesh.Microbenchmark {
 	path := m.microbenchPath(id)
 	if path == "" {
 		return nil
+	}
+	family := "stock"
+	if trellis {
+		path += ".trellis"
+		family = "trellis"
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
 	var sample rpcmesh.Microbenchmark
-	if json.Unmarshal(raw, &sample) != nil || sample.Source != "auto" ||
+	if json.Unmarshal(raw, &sample) != nil || sample.Source != "auto" || sample.Runtime != family ||
 		time.Since(sample.MeasuredAt) >= 24*time.Hour || sample.MeasuredAt.After(time.Now()) ||
 		len(sample.Devices) == 0 || len(sample.Devices) > 4 {
 		return nil
@@ -45,8 +54,24 @@ func (m *Manager) microbenchSample(id string) *rpcmesh.Microbenchmark {
 // AutoMicrobench is called asynchronously on authenticated heartbeat/tunnel
 // registration. Skip when disabled, busy or already recently attempted.
 func (m *Manager) AutoMicrobench(id string) {
-	if os.Getenv("NODEXLM_AUTO_RPC_MICROBENCH") != "1" || m.microbenchSample(id) != nil {
+	if os.Getenv("NODEXLM_AUTO_RPC_MICROBENCH") != "1" {
 		return
+	}
+	m.mu.Lock()
+	stockProvider, trellisProvider := m.rpcEndpoints, m.trellisRPCProvider
+	m.mu.Unlock()
+	for _, provider := range []struct {
+		guests  func() []RPCGuest
+		trellis bool
+	}{{stockProvider, false}, {trellisProvider, true}} {
+		if provider.guests == nil || m.microbenchSampleRuntime(id, provider.trellis) == nil {
+			continue
+		}
+		for _, guest := range provider.guests() {
+			if guest.ID == id {
+				return
+			}
+		}
 	}
 	m.mu.Lock()
 	if m.microbenchAttempts == nil {
@@ -86,7 +111,7 @@ func (m *Manager) MeasureRPCDevice(ctx context.Context, id string) (rpcmesh.Micr
 		m.mu.Unlock()
 		return rpcmesh.Microbenchmark{}, errors.New("unload models before RPC microbenchmark")
 	}
-	provider := m.rpcEndpoints
+	provider, trellisProvider := m.rpcEndpoints, m.trellisRPCProvider
 	m.poolCancel = cancel
 	m.microbenchNode = id
 	m.mu.Unlock()
@@ -98,11 +123,25 @@ func (m *Manager) MeasureRPCDevice(ctx context.Context, id string) (rpcmesh.Micr
 			break
 		}
 	}
+	trellis := false
+	if endpoint == "" && trellisProvider != nil {
+		for _, guest := range trellisProvider() {
+			if guest.ID == id && guest.CapacityBytes >= 64<<20 {
+				endpoint, trellis = guest.Endpoint, true
+				break
+			}
+		}
+	}
 	if endpoint == "" {
 		return rpcmesh.Microbenchmark{}, errors.New("Guest unavailable or insufficient memory")
 	}
 	// Drain callbacks cancel the native probe even after it claims a tunnel.
-	result, err := rpcmesh.Microbench(ctx, endpoint)
+	probe := rpcmesh.Microbench
+	if trellis {
+		path += ".trellis"
+		probe = rpcmesh.MicrobenchTrellis
+	}
+	result, err := probe(ctx, endpoint)
 	if err != nil {
 		return result, err
 	}

@@ -23,6 +23,10 @@ func waitTrellisGuests(ctx context.Context, provider func() []RPCGuest) error {
 }
 
 func waitRuntimeGuests(ctx context.Context, provider func() []RPCGuest, limit time.Duration) error {
+	return waitRuntimeCondition(ctx, limit, func() bool { return len(provider()) != 0 })
+}
+
+func waitRuntimeCondition(ctx context.Context, limit time.Duration, ready func() bool) error {
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
 	ticker := time.NewTicker(time.Second)
@@ -31,7 +35,7 @@ func waitRuntimeGuests(ctx context.Context, provider func() []RPCGuest, limit ti
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(provider()) != 0 {
+		if ready() {
 			return nil
 		}
 		select {
@@ -87,13 +91,19 @@ func startTrellisBenchmark(ctx context.Context, target string, mode func(bool) i
 		return nil, err
 	}
 	restore := func() { mode(false) }
-	if mode(true) == 0 {
+	expected := mode(true)
+	if expected == 0 {
 		restore()
 		return nil, errors.New("no enrolled compatible Trellis RPC Guest")
 	}
 	ready := func() []RPCGuest {
 		guests := provider()
 		if target == "cluster" {
+			// A controlled series must not silently benchmark only the
+			// first provisioned worker of a mixed cluster.
+			if len(guests) < expected {
+				return nil
+			}
 			return guests
 		}
 		for _, guest := range guests {

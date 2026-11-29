@@ -607,10 +607,14 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 		return err
 	}
 	requestedHostGPU, requestedGPULayers := s.HostGPU, s.GPULayers
+	expectedTrellisGuests := 0
 	if meta.Trellis {
 		distributed := s.Distributed
 		s = trellisHostSettings(s)
-		if distributed && trellisMode != nil && trellisProvider != nil && trellisMode(true) > 0 {
+		if distributed && trellisMode != nil && trellisProvider != nil {
+			expectedTrellisGuests = trellisMode(true)
+		}
+		if expectedTrellisGuests > 0 {
 			s.Distributed = true
 			s.HostGPU = "cpu"
 			s.GPULayers = "auto"
@@ -666,6 +670,20 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			return budgetErr
 		}
 		selection, selectErr := m.chooseRPC(s, model, uint64(size), hostCapacity, guests)
+		if selectErr != nil && expectedTrellisGuests > 0 && len(guests) < expectedTrellisGuests {
+			m.setPhase("provisioning_trellis_guests")
+			// A slow-to-start compatible Guest may be required for the
+			// capacity plan. Reevaluate as provisioning progresses.
+			waitErr := waitRuntimeCondition(ctx, 20*time.Minute, func() bool {
+				guests = filterRPCGuests(provider(), excluded)
+				selection, selectErr = m.chooseRPC(s, model, uint64(size), hostCapacity, guests)
+				return selectErr == nil || len(guests) >= expectedTrellisGuests
+			})
+			if waitErr != nil {
+				return errors.Join(selectErr, waitErr)
+			}
+			m.setPhase("selecting_guests")
+		}
 		if selectErr != nil {
 			return selectErr
 		}

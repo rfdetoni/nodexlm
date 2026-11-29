@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"os"
+	"slices"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
@@ -62,6 +63,17 @@ func trellisRuntimeMatches(cap protocol.RuntimeCapability) bool {
 		cap.RPCProtocolMajor == 10 && cap.RPCProtocolMinor == 0 && cap.RPCProtocolPatch == 3
 }
 
+// A native identity change fences existing relays even if the source commit
+// is unchanged (e.g. backend topology or protocol patch changed).
+func rpcIdentityChanged(old, next protocol.RuntimeCapability) bool {
+	return old.RPCSourceCommit != "" &&
+		(old.RPCSourceCommit != next.RPCSourceCommit ||
+			old.RPCProtocolMajor != next.RPCProtocolMajor ||
+			old.RPCProtocolMinor != next.RPCProtocolMinor ||
+			old.RPCProtocolPatch != next.RPCProtocolPatch ||
+			!slices.Equal(old.RPCDevices, next.RPCDevices))
+}
+
 // SetTrellisRPC is called only at a primary model transition, after the
 // previous process has stopped. Android candidates require an explicit opt-in; iOS stays stock.
 func (s *Server) SetTrellisRPC(enabled bool) int {
@@ -72,10 +84,13 @@ func (s *Server) SetTrellisRPC(enabled bool) int {
 	s.trellisRPC = enabled
 	count := 0
 	for id, n := range s.nodes {
+		cap := n.device.Runtime
 		if !trellisEligible(n.device) {
+			if cap.RPCSourceCommit == llamaruntime.TrellisSourceCommit {
+				s.rpcHub.Remove(id)
+			}
 			continue
 		}
-		cap := n.device.Runtime
 		if cap.RPCSourceCommit != llamaruntime.SourceCommit && cap.RPCSourceCommit != llamaruntime.TrellisSourceCommit {
 			continue
 		}

@@ -39,5 +39,8 @@ func provisionTrellisGuest(home string, profile protocol.Device, allowGPU bool) 
 		}
 	}
 	_, worker, err = llamaruntime.EnsureTrellisRPC(ctx, home)
+	if err == nil {
+		err = llamaruntime.VerifyTrellisDevices(ctx, worker, "CPU")
+	}
 	return "cpu", worker, "CPU", err
 }

@@ -169,3 +169,19 @@ the requested Trellis runtime and all specified Guests, with nonzero
 bidirectional RPC traffic in every measured round. Reports contain aggregate
 counters and hashed topology, not raw node IDs or credentials. Physical
 hardware and GPU backend certification still require device-side evidence.
+
+## Runtime admission and measurements
+
+Every provisioned desktop Trellis RPC candidate now includes the six-format
+native graph check. The CPU fallback is tested before being advertised, just
+as the GPU candidate is. A cross-process installation lock prevents another
+CLI from quarantining or replacing a runtime during installation. Changes in
+wire revision or native device ordering invalidate the existing relay even
+when the source commit stays unchanged.
+
+Production loading retries an initially insufficient placement while eligible
+Guests are provisioning. Controlled cluster benchmarks wait for the initially
+eligible count, rather than accepting only the first ready Guest. Cancellation
+still restores the stock policy. Stock and Trellis tensor microbenchmarks use
+their respective wire revisions and separate cache files. Controlled CPU Host
+Trellis inference rates are not used to predict experimental GPU placements.

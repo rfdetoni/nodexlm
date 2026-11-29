@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
@@ -65,6 +66,17 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 		return choosePrimary(s, meta, size, hostBudget, guests)
 	}
 	allSamples, fingerprint := measurements.samples, measurements.fingerprint
+	// Controlled Trellis benchmarks use a CPU Host. They cannot predict
+	// a production GPU placement or be reused across native families.
+	filtered := make([]InferenceSample, 0, len(allSamples))
+	for _, sample := range allSamples {
+		trellisSample := strings.HasSuffix(sample.BenchmarkTopology, ":trellis-cpu-host")
+		if trellisSample != meta.Trellis || (trellisSample && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") == "1") {
+			continue
+		}
+		filtered = append(filtered, sample)
+	}
+	allSamples = filtered
 	samples := placementBenchmarks(allSamples, fingerprint, measurements.now)
 	// A suspect aggregate cluster rate is not a per-node placement rate.
 	for _, sample := range allSamples {
@@ -206,7 +218,7 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 			basis != "" && sample.RateBasis == basis {
 			candidate.Performance.TokensPerSecond = sample.TokensPerSecond
 		}
-		if micro := m.microbenchSample(guest.ID); micro != nil {
+		if micro := m.microbenchSampleRuntime(guest.ID, meta.Trellis); micro != nil {
 			for _, sample := range micro.Devices {
 				if sample.Bytes == 32<<20 {
 					rate := min(sample.UploadMiBPerSecond, sample.ReadbackMiBPerSecond)

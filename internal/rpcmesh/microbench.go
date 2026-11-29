@@ -8,6 +8,8 @@ import (
 	"math"
 	"net"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 )
 
 type TensorMeasurement struct {
@@ -19,6 +21,7 @@ type TensorMeasurement struct {
 
 type Microbenchmark struct {
 	Source     string              `json:"source"`
+	Runtime    string              `json:"runtime"`
 	MeasuredAt time.Time           `json:"measured_at"`
 	Devices    []TensorMeasurement `json:"devices"`
 }
@@ -26,10 +29,24 @@ type Microbenchmark struct {
 // Microbench uses the authenticated private relay, with at most two native
 // devices (the supported CPU/GPU topology), 160 MiB wire payload and 30 s.
 func Microbench(ctx context.Context, endpoint string) (Microbenchmark, error) {
+	return microbenchRuntime(ctx, endpoint, false)
+}
+
+func MicrobenchTrellis(ctx context.Context, endpoint string) (Microbenchmark, error) {
+	return microbenchRuntime(ctx, endpoint, true)
+}
+
+func microbenchRuntime(ctx context.Context, endpoint string, trellis bool) (Microbenchmark, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	result := Microbenchmark{Source: "auto"}
-	_, err := withRPCProbe(ctx, endpoint, 30*time.Second, func(conn net.Conn, count uint32) error {
+	major, minor := llamaruntime.RPCProtocolVersion()
+	version := [3]byte{major, minor, llamaruntime.RPCProtocolPatch()}
+	result := Microbenchmark{Source: "auto", Runtime: "stock"}
+	if trellis {
+		version = [3]byte{10, 0, 3}
+		result.Runtime = "trellis"
+	}
+	_, err := withRPCProbeVersion(ctx, endpoint, 30*time.Second, version, func(conn net.Conn, count uint32) error {
 		if count > 2 {
 			return errors.New("microbenchmark supports at most two RPC devices")
 		}

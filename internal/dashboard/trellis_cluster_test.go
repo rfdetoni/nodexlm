@@ -104,3 +104,25 @@ func TestTrellisBenchmarkUsesSameCPUHost(t *testing.T) {
 		t.Fatal("benchmark changed user settings")
 	}
 }
+
+func TestTrellisBenchmarkWaitsForAllExpectedGuests(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var restored bool
+	mode := func(enabled bool) int {
+		if !enabled {
+			restored = true
+		}
+		return 2
+	}
+	provider := func() []RPCGuest {
+		cancel()
+		return []RPCGuest{{ID: "only-one"}}
+	}
+	if _, err := startTrellisBenchmark(ctx, "cluster", mode, provider); !errors.Is(err, context.Canceled) {
+		t.Fatalf("partial cluster accepted: %v", err)
+	}
+	if !restored {
+		t.Fatal("stock policy was not restored")
+	}
+}
