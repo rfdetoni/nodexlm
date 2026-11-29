@@ -52,14 +52,38 @@ def topology_digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def run_experiment(call, model, runs, cluster_rounds, cluster_only=False):
+def verify_required_placement(validated, host, require_trellis, required_guests):
+    topology = validated["cluster_topology"]
+    if require_trellis and (not topology.endswith(":trellis-cpu-host") or
+                            host is not None and not host.get("benchmark_topology", "").endswith(":trellis-cpu-host")):
+        raise ValueError("expected the controlled Trellis CPU Host runtime")
+    # The topology begins with full authenticated IDs, not display names or
+    # substring matches. Require actual bidirectional traffic in every round.
+    selected = set()
+    for part in topology.split(":"):
+        if not re.fullmatch(r"[a-f0-9]{64}", part):
+            break
+        selected.add(part)
+    if not set(required_guests) <= selected:
+        raise ValueError("required Guest missing from measured placement")
+    for delta in validated["rpc_relay_deltas"]:
+        for node in required_guests:
+            counters = delta.get(node, {})
+            if counters.get("bytes_to_guest", 0) <= 0 or counters.get("bytes_from_guest", 0) <= 0:
+                raise ValueError("required Guest has no measured bidirectional RPC traffic")
+
+
+def run_experiment(call, model, runs, cluster_rounds, cluster_only=False,
+                   require_trellis=False, required_guests=()):
     """call(path, body) returns the authenticated server's decoded JSON."""
     if not 3 <= runs <= 10 or not 3 <= cluster_rounds <= 10:
         raise ValueError("at least three independent cycles and cluster rounds required")
     result = {"schema": "nodexlm-lab-ab-v1", "measured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
               "model": model, "status": "incomplete", "cycles_requested": runs,
               "cluster_rounds_requested": cluster_rounds, "cycles": [], "failure": None,
-              "summary": None, "timing_note": "SSE chunk latencies are not per-token timings; absent metrics are not zero."}
+              "summary": None, "timing_note": "SSE chunk latencies are not per-token timings; absent metrics are not zero.",
+              "required_runtime": "trellis-cpu-host" if require_trellis else None,
+              "required_guest_count": len(set(required_guests)), "physical_acceptance": "not-established"}
     identity = None
     for i in range(runs):
         order = ["cluster"] if cluster_only else (["host", "cluster"] if i % 2 == 0 else ["cluster", "host"])
@@ -73,6 +97,7 @@ def run_experiment(call, model, runs, cluster_rounds, cluster_only=False):
             if not cluster_only and host is None:
                 raise ValueError("Host measurement missing")
             validated = BASE["report"](model, host, rounds, {})
+            verify_required_placement(validated, host, require_trellis, required_guests)
             if len(rounds) != cluster_rounds:
                 raise ValueError("server returned an unexpected number of rounds")
             current = (validated["fingerprint"], validated["rate_basis"],
@@ -146,6 +171,10 @@ def main(argv=None):
     parser.add_argument("--runs", type=int, choices=range(3, 11), default=3)
     parser.add_argument("--cluster-rounds", type=int, choices=range(3, 11), default=3)
     parser.add_argument("--cluster-only", action="store_true")
+    parser.add_argument("--require-trellis", action="store_true",
+                        help="reject any measured runtime other than controlled Trellis CPU Host")
+    parser.add_argument("--require-guest", action="append", default=[],
+                        help="require this authenticated node ID in every placement and traffic sample")
     parser.add_argument("--token-env", default="NODEXLM_ADMIN_TOKEN")
     parser.add_argument("--ca-cert", type=pathlib.Path)
     parser.add_argument("--output-dir", type=pathlib.Path, required=True, help="new directory; existing results are never overwritten")
@@ -154,6 +183,8 @@ def main(argv=None):
         parser.error("--model must be a GGUF filename without directories")
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", args.token_env):
         parser.error("invalid token environment variable name")
+    if any(not re.fullmatch(r"[a-f0-9]{64}", node) for node in args.require_guest):
+        parser.error("--require-guest requires a 64-character authenticated node ID")
     token = os.environ.get(args.token_env)
     if not token:
         parser.error("missing administrator token environment variable")
@@ -162,7 +193,8 @@ def main(argv=None):
     args.output_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
     def call(path, body):
         return BASE["post"](opener, base, path, token, body, 30 * 60)
-    result = run_experiment(call, args.model, args.runs, args.cluster_rounds, args.cluster_only)
+    result = run_experiment(call, args.model, args.runs, args.cluster_rounds, args.cluster_only,
+                            args.require_trellis, args.require_guest)
     BASE["save"](args.output_dir / "benchmark-results.json", result)
     write_markdown(args.output_dir / "BENCHMARK_REPORT.md", markdown(result))
     print(f"Benchmark status: {result['status']}")

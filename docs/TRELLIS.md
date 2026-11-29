@@ -145,3 +145,27 @@ the upstream HTTP endpoint does not provide the same authentication contract as
 the stock runtime. The adapter is loopback-only and does not participate in
 GGML tensor RPC. Other external adapters still require separately configured
 endpoints. Actual inference using the new artifacts requires platform testing.
+
+## Mixed-device validation
+
+The Trellis native CI also exercises the actual pinned CPU worker through two
+authenticated TLS/CONNECT relay endpoints. One enrollment uses an Android
+candidate capability profile to test signed policy transitions and rejects a
+stock ABI during Trellis mode. Both native workers are desktop binaries; this
+is not Android emulation or real-model certification.
+
+For physical validation, run the controlled benchmark with the target Trellis
+GGUF already available, no resident model, and the intended enrolled nodes:
+
+    export NODEXLM_ADMIN_TOKEN="$(nodexlm web-token)"
+    python3 scripts/benchmark-lab.py --model MODEL.gguf --require-trellis \
+      --require-guest ANDROID_NODE_ID --require-guest DESKTOP_NODE_ID \
+      --output-dir ./trellis-lab-result
+    unset NODEXLM_ADMIN_TOKEN
+
+Use actual 64-character authenticated node IDs and a new output directory.
+Add --cluster-only if the Host cannot fit the full model. Each cycle must use
+the requested Trellis runtime and all specified Guests, with nonzero
+bidirectional RPC traffic in every measured round. Reports contain aggregate
+counters and hashed topology, not raw node IDs or credentials. Physical
+hardware and GPU backend certification still require device-side evidence.
