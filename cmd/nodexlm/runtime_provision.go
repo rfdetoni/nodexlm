@@ -28,6 +28,13 @@ func runtimesCommand(args []string) error {
 	}
 	c, cancel := ctx()
 	defer cancel()
+	if llamaruntime.IsOCIRuntime(*id) {
+		image, err := llamaruntime.EnsureOCIRuntime(c, *home, *id)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"engine": *id, "image": image, "status": "installed", "kind": "oci-image"})
+	}
 	var binary string
 	var err error
 	switch *id {
@@ -37,6 +44,8 @@ func runtimesCommand(args []string) error {
 		binary, err = llamaruntime.EnsureTrellis(c, *home, "cpu")
 	case "mistralrs":
 		binary, _, err = llamaruntime.EnsureMistralRS(c, *home, false)
+	case "lmstudio":
+		binary, err = llamaruntime.EnsureLMStudio(c, *home)
 	default:
 		binary, err = llamaruntime.EnsureOptionalRuntime(c, *home, *id)
 	}

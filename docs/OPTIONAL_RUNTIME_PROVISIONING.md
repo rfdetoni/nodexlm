@@ -59,9 +59,7 @@ a curated cross-platform transitive lock. A missing dependency, incompatible
 wheel or failed server help probe rejects publication.
 
 The returned executable is a local server launcher, not proof of native model
-inference or GPU compatibility. TensorRT-LLM,
-TabbyAPI, TGI and LM Studio still require reviewed platform packages and
-separate execution tests. No new runtime is admitted to tensor RPC.
+inference or GPU compatibility. The OCI and llmster candidates below still require separate execution tests. No new runtime is admitted to tensor RPC.
 
 ik_llama.cpp now also has a CPU GGUF managed adapter, with a temporary
 private API-key file and the same process cleanup and readiness polling as
@@ -95,3 +93,52 @@ copy. The native loopback server is unauthenticated, so enable it explicitly:
 The dashboard uses host_gpu=cpu, gpu_layers=0, and distributed=false. No
 new alternative engine is compatible with stock/Trellis tensor RPC merely
 because it supports OpenAI chat.
+
+## Remaining runtime provisioning
+
+All concrete engine IDs in the registry now have a provisioning path.
+The generic `openai` entry is a transport adapter, not a downloadable engine.
+Provisioning is on demand and platform-scoped; it does not download all
+engines to every Guest or expose an inference service.
+
+| Engine | Distribution | Admitted platform |
+| --- | --- | --- |
+| TGI | 3.3.7 GHCR pinned CPU or CUDA manifest | Linux AMD64 |
+| TabbyAPI | GHCR pinned Linux AMD64 manifest | Linux AMD64 CUDA candidate |
+| TensorRT-LLM | NVIDIA NGC release 1.3.0 pinned per-architecture manifest | Linux AMD64/ARM64 CUDA candidate |
+| LM Studio | llmster 0.1.2-1 full bundle, vendor SHA-512 first-use pin | Linux/macOS/Windows AMD64/ARM64 candidate |
+
+The OCI provisioner only pulls and validates images; it does not create or
+run containers. It requires an existing local Docker socket (remote Docker
+contexts are rejected), verifies the storage budget, serializes large pulls,
+and checks architecture and digest after download. No Docker package is
+installed or elevated privileges requested. CUDA candidates require the
+existing conservative NVIDIA preflight. TGI's repository is archived and
+the NGC release image has published vulnerability scan findings; these
+are explicitly experimental images, not a security certification.
+
+    NODEXLM_EXPERIMENTAL_OCI_RUNTIMES=1 nodexlm runtimes provision --engine tgi
+    NODEXLM_EXPERIMENTAL_OCI_RUNTIMES=1 NODEXLM_EXPERIMENTAL_CUDA_RUNTIMES=1 nodexlm runtimes provision --engine tabbyapi
+    NODEXLM_EXPERIMENTAL_OCI_RUNTIMES=1 NODEXLM_EXPERIMENTAL_CUDA_RUNTIMES=1 nodexlm runtimes provision --engine tensorrt-llm
+
+The CLI returns an immutable `image` reference, never a fake executable
+path. Source manifest references: official GitHub Packages pages for
+huggingface/text-generation-inference and theroyallab/tabbyapi; NVIDIA
+NGC catalog release/1.3.0.
+
+For LM Studio the fixed vendor archive and mandatory SHA-512 sidecar are
+downloaded over public HTTPS, bounded, verified and extracted without
+running the online install script. The vendor's verified bootstrap is
+called with a private HOME/profile and PATH modification disabled. The
+CLI is probed and the resulting inventory sealed before readiness.
+Vendor checksum first-use trust is explicit, not an independently pinned
+release hash. The published checksum endpoints were not reachable from
+the development environment; the physical bootstrap remains unverified.
+
+    NODEXLM_EXPERIMENTAL_LMSTUDIO=1 nodexlm runtimes provision --engine lmstudio
+
+The private LM Studio home must be retained when integrating a managed
+server. No daemon is started by this provisioner and no model is loaded.
+Full runtime lifecycle, remote Guest policy and model transfer remain
+separate work. No alternative backend has been admitted to stock/Trellis
+tensor RPC.

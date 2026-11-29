@@ -104,6 +104,15 @@ func openVINOPlatform(raw string) string {
 }
 
 func OptionalRuntimeAvailable(id string) bool {
+	if id == "lmstudio" {
+		_, _, ok := llmsterArtifact(runtime.GOOS, runtime.GOARCH)
+		return ok
+	}
+	if IsOCIRuntime(id) {
+		_, cpu := ociRuntimeArtifact(id, runtime.GOOS, runtime.GOARCH, false)
+		_, gpu := ociRuntimeArtifact(id, runtime.GOOS, runtime.GOARCH, true)
+		return cpu || gpu
+	}
 	if _, ok := pythonRuntimeArtifact(id, runtime.GOOS, runtime.GOARCH); ok {
 		return true
 	}
@@ -117,6 +126,12 @@ func OptionalRuntimeAvailable(id string) bool {
 // EnsureOptionalRuntime installs into a private, per-platform sealed cache.
 // The exact published digest is checked before extraction or execution.
 func EnsureOptionalRuntime(ctx context.Context, home, id string) (string, error) {
+	if id == "lmstudio" {
+		return EnsureLMStudio(ctx, home)
+	}
+	if IsOCIRuntime(id) {
+		return "", errors.New("OCI runtimes must be provisioned with EnsureOCIRuntime, not as local executables")
+	}
 	if id == "mlx-lm" || id == "vllm" || id == "sglang" {
 		return EnsurePythonRuntime(ctx, home, id)
 	}
