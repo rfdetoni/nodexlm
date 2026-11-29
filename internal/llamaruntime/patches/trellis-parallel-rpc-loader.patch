@@ -1,0 +1,257 @@
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -10,7 +10,9 @@
+ #include "ggml-cpp.h"
+ 
+ #include <cstddef>
+-#include <cstring>
++#include <cstring>
++#include <functional>
++#include <mutex>
+ #include <map>
+ #include <set>
+ #include <stdexcept>
+@@ -146,7 +148,13 @@
+     std::string arch_name;
+     LLM_KV      llm_kv    = LLM_KV(LLM_ARCH_UNKNOWN);
+ 
+-    size_t size_done = 0;
++    // Model-wide RPC uploads are joined before any mapping can be released.
++    std::set<const ggml_tensor *> rpc_prequeued;
++    std::mutex rpc_file_mutex;
++    std::function<void()> rpc_finish;
++    std::function<size_t()> rpc_pending_bytes;
++
++    size_t size_done = 0;
+     size_t size_data = 0;
+     std::vector<std::pair<size_t, size_t>> mmaps_used;
+ 
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -2329,15 +2329,27 @@
+             continue;
+         }
+ 
+-        if (progress_callback) {
+-            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+-                return false;
+-            }
+-        }
+-
+-        size_t n_size = ggml_nbytes(cur);
+-
+-        if (f16_from_bf16.count(ggml_get_name(cur))) {
++        if (progress_callback) {
++            const size_t pending = rpc_pending_bytes ? rpc_pending_bytes() : 0;
++            if (!progress_callback((float) (size_done - std::min(size_done, pending)) / size_data, progress_callback_user_data)) {
++                return false;
++            }
++        }
++
++        size_t n_size = ggml_nbytes(cur);
++        if (rpc_prequeued.count(cur)) {
++            size_done += n_size;
++            continue;
++        }
++
++        // Buffered RPC workers share the original opened GGUF file cursors.
++        // Lazy/mapped reads do not touch those cursors.
++        std::unique_lock<std::mutex> file_lock(rpc_file_mutex, std::defer_lock);
++        if (!use_mmap && !rpc_prequeued.empty()) {
++            file_lock.lock();
++        }
++
++        if (f16_from_bf16.count(ggml_get_name(cur))) {
+             // LLAMA_BF16_TO_F16: bf16 in the file, f16 in the buffer, checked and converted chunk by chunk; on the first value
+             // f16 cannot hold exactly the tensor goes back to bf16 (same size, its buffer type was chosen for bf16)
+             const size_t n = n_size / sizeof(uint16_t);
+@@ -2555,8 +2567,9 @@
+     }
+ 
+     // check if this is the last call and do final cleanup
+-    if (size_done >= size_data) {
+-        if (!f16_from_bf16.empty()) {
++    if (size_done >= size_data) {
++        if (rpc_finish) { rpc_finish(); }
++        if (!f16_from_bf16.empty()) {
+             LLAMA_LOG_INFO("%s: bf16 -> f16: %zu values below 2^-14 rounded (error <= 3e-8), %zu of %zu tensors kept bf16\n",
+                     __func__, f16_from_bf16_rounded, f16_from_bf16_kept, f16_from_bf16.size());
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -26,7 +26,11 @@
+ #include "ggml-alloc.h"
+ #include "ggml-cpp.h"
+ 
+-#include <algorithm>
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <exception>
++#include <thread>
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
+@@ -2196,12 +2200,153 @@
+         });
+     }
+ 
+-    // load tensor data
+-    for (auto & [ctx, bufs] : ctx_bufs) {
+-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+-            return false;
+-        }
+-    }
++    // One queue per physical endpoint, not one per RPC device. A Guest may
++    // advertise several devices sharing a single native dispatcher.
++    struct rpc_upload_task {
++        ggml_tensor * tensor;
++        const void * mapped;
++        llama_file * file;
++        size_t offset;
++        size_t size;
++    };
++    const char * setting = std::getenv("NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD");
++    const bool requested = setting && std::strcmp(setting, "1") == 0;
++    std::map<std::string, std::vector<rpc_upload_task>> destinations;
++    std::atomic<size_t> pending{0}, active{0}, peak{0};
++    std::atomic<bool> cancelled{false};
++    std::mutex error_mutex;
++    std::exception_ptr failure;
++    if (requested && !ml.no_alloc && !ml.use_direct_io && !ml.check_tensors && !ml.files.empty()) {
++        for (auto & [ctx, bufs] : ctx_bufs) {
++            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++                if (!t->buffer || !t->data || ml.lazy.has(t) || ml.f16_from_bf16.count(ggml_get_name(t))) {
++                    continue;
++                }
++                auto * buft = ggml_backend_buffer_get_type(t->buffer);
++                auto * dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
++                if (!dev || std::strncmp(ggml_backend_dev_name(dev), "RPC", 3) != 0 ||
++                        ggml_backend_buffer_is_host(t->buffer)) {
++                    continue;
++                }
++                const auto * w = ml.get_weight(ggml_get_name(t));
++                const size_t n = ggml_nbytes(t);
++                if (!w || !w->tensor || !n || n != ggml_nbytes(w->tensor) || t->type != w->tensor->type) {
++                    continue;
++                }
++                auto * file = ml.files.at(w->idx).get();
++                if (!file || (!ml.use_mmap && file->read_alignment() != 1) ||
++                        w->offs > file->size() || n > file->size() - w->offs) {
++                    continue;
++                }
++                // External PLE and transformed/lazy weights keep the upstream
++                // loader semantics. Do not prequeue their reads.
++                if (ml.ple_idx >= 0 && w->idx == ml.ple_idx) {
++                    continue;
++                }
++                const void * mapped = ml.use_mmap ?
++                    static_cast<const uint8_t *>(ml.mappings.at(w->idx)->addr()) + w->offs : nullptr;
++                const char * endpoint = ggml_backend_dev_description(dev);
++                if (!endpoint || !*endpoint) {
++                    throw std::runtime_error("Trellis RPC endpoint missing");
++                }
++                destinations[endpoint].push_back({t, mapped, ml.use_mmap ? nullptr : file, w->offs, n});
++            }
++        }
++    }
++    // Cap memory and thread growth. A single endpoint uses the native loader.
++    if (destinations.size() < 2 || destinations.size() > 64) {
++        destinations.clear();
++    }
++    for (const auto & entry : destinations) {
++        for (const auto & task : entry.second) {
++            ml.rpc_prequeued.insert(task.tensor);
++            pending.fetch_add(task.size);
++        }
++    }
++
++    struct upload_workers {
++        std::atomic<bool> & cancelled;
++        std::vector<std::thread> threads;
++        void join() {
++            for (auto & thread : threads) {
++                if (thread.joinable()) { thread.join(); }
++            }
++        }
++        ~upload_workers() {
++            cancelled.store(true);
++            join();
++        }
++    } workers{cancelled, {}};
++    struct clear_upload_callbacks {
++        llama_model_loader & loader;
++        ~clear_upload_callbacks() {
++            loader.rpc_finish = nullptr;
++            loader.rpc_pending_bytes = nullptr;
++            loader.rpc_prequeued.clear();
++        }
++    } clear_callbacks{ml};
++
++    bool drained = false;
++    ml.rpc_pending_bytes = [&] { return pending.load(); };
++    ml.rpc_finish = [&] {
++        if (drained) { return; }
++        workers.join();
++        drained = true;
++        if (failure) { std::rethrow_exception(failure); }
++        if (!destinations.empty()) {
++            LLAMA_LOG_INFO("%s: Trellis parallel RPC workers=%zu peak_concurrent_tensor_calls=%zu\n",
++                    __func__, destinations.size(), peak.load());
++        }
++    };
++    if (!destinations.empty()) {
++        LLAMA_LOG_INFO("%s: Trellis parallel RPC uploads planned endpoints=%zu bytes=%zu\n",
++                __func__, destinations.size(), pending.load());
++    }
++    workers.threads.reserve(destinations.size());
++    for (auto & entry : destinations) {
++        auto * tasks = &entry.second;
++        workers.threads.emplace_back([&, tasks] {
++            try {
++                std::vector<uint8_t> scratch;
++                for (const auto & task : *tasks) {
++                    if (cancelled.load()) { return; }
++                    const size_t current = active.fetch_add(1) + 1;
++                    size_t observed = peak.load();
++                    while (observed < current && !peak.compare_exchange_weak(observed, current)) {}
++                    if (task.file) {
++                        if (scratch.empty()) { scratch.resize(1024 * 1024); }
++                        for (size_t off = 0; off < task.size;) {
++                            if (cancelled.load()) { return; }
++                            const size_t count = std::min(scratch.size(), task.size - off);
++                            {
++                                std::lock_guard<std::mutex> lock(ml.rpc_file_mutex);
++                                task.file->seek(task.offset + off, SEEK_SET);
++                                task.file->read_raw(scratch.data(), count);
++                            }
++                            ggml_backend_tensor_set(task.tensor, scratch.data(), off, count);
++                            off += count;
++                        }
++                    } else {
++                        ggml_backend_tensor_set(task.tensor, task.mapped, 0, task.size);
++                    }
++                    pending.fetch_sub(task.size);
++                    active.fetch_sub(1);
++                }
++            } catch (...) {
++                cancelled.store(true);
++                std::lock_guard<std::mutex> lock(error_mutex);
++                if (!failure) { failure = std::current_exception(); }
++            }
++        });
++    }
++
++    // Local/non-eligible tensors load while the independent RPC queues run.
++    for (auto & [ctx, bufs] : ctx_bufs) {
++        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
++            return false;
++        }
++    }
++    ml.rpc_finish();
+ 
+     if (use_mmap_buffer) {
+         for (auto & mapping : ml.mappings) {

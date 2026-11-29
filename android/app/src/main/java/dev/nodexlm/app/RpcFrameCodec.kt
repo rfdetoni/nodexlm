@@ -56,18 +56,29 @@ internal object RpcFrameCodec {
         private val stream = DataOutputStream(output)
         private val deflater = Deflater(Deflater.BEST_SPEED, true)
         private val encoded = ByteArray(MAX_FRAME)
+        private var compressionMisses = 0
+        private var rawFramesLeft = 0
+
         fun write(buffer: ByteArray, length: Int) {
             require(length in 1..buffer.size)
             var offset = 0
             while (offset < length) {
                 val raw = minOf(MAX_FRAME, length - offset)
                 var wire = raw
-                if (raw >= MIN_COMPRESS) {
+                if (raw >= MIN_COMPRESS && rawFramesLeft > 0) {
+                    rawFramesLeft--
+                } else if (raw >= MIN_COMPRESS) {
                     deflater.reset()
                     deflater.setInput(buffer, offset, raw)
                     deflater.finish()
                     val n = deflater.deflate(encoded)
-                    if (deflater.finished() && n > 0 && n + 8 < raw - raw / 8) wire = n
+                    if (deflater.finished() && n > 0 && n + 8 < raw - raw / 8) {
+                        wire = n
+                        compressionMisses = 0
+                    } else {
+                        compressionMisses = minOf(2, compressionMisses + 1)
+                        if (compressionMisses == 2) rawFramesLeft = 7
+                    }
                 }
                 stream.writeInt(raw)
                 stream.writeInt(wire)

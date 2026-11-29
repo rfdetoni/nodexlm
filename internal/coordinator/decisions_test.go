@@ -159,7 +159,7 @@ func TestAdaptiveDecisionRoutingAvoidsHotAndBusyWorkers(t *testing.T) {
 	defer s.CloseRPC()
 	hot := decisionTestNode(t, s, "hot")
 	cold := decisionTestNode(t, s, "cold")
-	temperature := 4
+	temperature := 2
 	s.mu.Lock()
 	s.nodes[hot.NodeID].device.ThermalStatus = &temperature
 	s.decisionTimings[hot.NodeID] = []time.Duration{100 * time.Millisecond}

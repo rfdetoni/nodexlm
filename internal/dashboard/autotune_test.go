@@ -169,3 +169,23 @@ func TestRecommendLatencySettingsRejectsDecodeOnlyAndDifferentWorkload(t *testin
 		t.Fatalf("expected lower total latency with identical workload: %+v", got)
 	}
 }
+
+func TestTrellisTuneCandidatesOnlyVaryCPUAndPrefill(t *testing.T) {
+	s := Settings{Model: "trellis.gguf", Threads: 4, Distributed: true, HostGPU: "auto",
+		ContextTokens: 2048, SpeculativeMode: "off", GPULayers: "auto"}
+	rows := trellisTuneCandidates(s, 8, "slow")
+	if len(rows) < 3 || rows[0].Settings != s {
+		t.Fatalf("missing baseline or tuning candidates: %+v", rows)
+	}
+	for _, row := range rows[1:] {
+		if row.Name != "cpu" && row.Name != "prefill" {
+			t.Fatalf("unsupported Trellis candidate: %+v", row)
+		}
+		settings := row.Settings
+		settings.Threads, settings.ThreadsBatch = s.Threads, s.ThreadsBatch
+		settings.BatchSize, settings.UBatchSize = s.BatchSize, s.UBatchSize
+		if settings != s {
+			t.Fatal("Trellis tuner modified the model, placement or unsupported options")
+		}
+	}
+}

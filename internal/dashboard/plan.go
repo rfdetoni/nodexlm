@@ -58,14 +58,25 @@ func (m *Manager) Plan() (map[string]any, error) {
 	m.mu.Lock()
 	settings := m.settings
 	provider := m.rpcEndpoints
+	trellisProvider := m.trellisRPCProvider
 	m.mu.Unlock()
 	path, err := modelPath(m.modelDir, settings.Model)
 	if err != nil {
 		return nil, err
 	}
-	meta, err := local.InspectGGUF(path)
+	meta, err := m.inspectInferenceGGUF(path, settings)
 	if err != nil {
 		return nil, err
+	}
+	if meta.Trellis {
+		distributed := settings.Distributed
+		settings = trellisHostSettings(settings)
+		if distributed && trellisProvider != nil && len(trellisProvider()) > 0 {
+			settings.Distributed = true
+			settings.HostGPU = "cpu"
+			settings.GPULayers = "auto"
+			provider = trellisProvider
+		}
 	}
 	size, err := local.ModelSize(path)
 	if err != nil {
@@ -74,7 +85,11 @@ func (m *Manager) Plan() (map[string]any, error) {
 	if meta.BlockCount == 0 {
 		return nil, errors.New("GGUF block_count is unavailable")
 	}
-	host, err := m.hostBudget(settings, hardware.Collect("Host", nil))
+	profile := hardware.Collect("Host", nil)
+	if meta.Trellis {
+		profile = trellisHostProfile(profile, settings)
+	}
+	host, err := m.hostBudget(settings, profile)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +100,9 @@ func (m *Manager) Plan() (map[string]any, error) {
 	excluded := []string{}
 	var suggestions []planSuggestion
 	selectionReason := "Local-only inference"
+	if meta.Trellis {
+		selectionReason = "Trellis: prévia local; o carregamento pode provisionar Guests compatíveis sob demanda (esta prévia não altera a política do cluster)."
+	}
 	if settings.Distributed {
 		var guests []RPCGuest
 		if provider != nil {
@@ -151,6 +169,9 @@ func (m *Manager) Plan() (map[string]any, error) {
 		}
 	} else {
 		if uint64(size) > host {
+			if meta.Trellis && trellisProvider != nil {
+				return nil, errors.New("Trellis Host capacity insufficient; load to provision compatible RPC Guests before requesting a distributed preview")
+			}
 			return nil, errors.New("model weights exceed reported Host budget")
 		}
 		if err := validatePlacementMemory(meta, settings, uint64(size), host, nil); err != nil {
@@ -190,7 +211,14 @@ func (m *Manager) Plan() (map[string]any, error) {
 	if kvType == "" {
 		kvType = "f16"
 	}
-	return map[string]any{"suggestions": append(suggestions, speculativeSuggestion(nodes)...), "estimated_minimum_runtime_bytes": estimateTransientBytes(meta, settings), "bundled_rpc_release": llamaruntime.BundledRPCRelease(), "bundled_parallel_rpc_uploads_supported": llamaruntime.BundledParallelRPCUploadsSupported(), "estimated_kv_type": kvType, "strategy": strategy, "objective": strategy, "allocation_basis": "estimated", "snapshot_fingerprint": m.benchmarkSignature(settings, settings.Model), "primary_node": settings.PrimaryNode, "excluded_guests": excluded, "selection_reason": selectionReason, "model": settings.Model, "size_bytes": size, "blocks": meta.BlockCount, "nodes": nodes, "estimated_kv_bytes": kvBytes, "tokens_per_second": tps, "bottleneck": bottleneck, "notice": "Layer placement and KV memory are estimates; native GGML determines actual allocation. Network advisory thresholds: RTT >10 ms or aggregate echo <50 MiB/s. Tokens/s is an observed measurement for this model, not a prediction from bandwidth; configuration or node changes can invalidate comparison."}, nil
+	if !meta.Trellis {
+		suggestions = append(suggestions, speculativeSuggestion(nodes)...)
+	}
+	runtimeFamily, rpcRelease := "llama.cpp", llamaruntime.BundledRPCRelease()
+	if meta.Trellis {
+		runtimeFamily, rpcRelease = "trellis", llamaruntime.TrellisRPCRelease
+	}
+	return map[string]any{"suggestions": suggestions, "runtime_family": runtimeFamily, "runtime_rpc_release": rpcRelease, "estimated_minimum_runtime_bytes": estimateTransientBytes(meta, settings), "bundled_rpc_release": llamaruntime.BundledRPCRelease(), "bundled_parallel_rpc_uploads_supported": !meta.Trellis && llamaruntime.BundledParallelRPCUploadsSupported(), "estimated_kv_type": kvType, "strategy": strategy, "objective": strategy, "allocation_basis": "estimated", "snapshot_fingerprint": m.benchmarkSignature(settings, settings.Model), "primary_node": settings.PrimaryNode, "excluded_guests": excluded, "selection_reason": selectionReason, "model": settings.Model, "size_bytes": size, "blocks": meta.BlockCount, "nodes": nodes, "estimated_kv_bytes": kvBytes, "tokens_per_second": tps, "bottleneck": bottleneck, "notice": "Layer placement and KV memory are estimates; native GGML determines actual allocation. Network advisory thresholds: RTT >10 ms or aggregate echo <50 MiB/s. Tokens/s is an observed measurement for this model, not a prediction from bandwidth; configuration or node changes can invalidate comparison."}, nil
 }
 func (m *Manager) networkSample(id string) *rpcmesh.Measurement {
 	if len(id) != 64 {

@@ -54,13 +54,19 @@ type RuntimeCapability struct {
 	// RPCDevices lists native device kinds in ggml-rpc-server exposure order.
 	// For example ["gpu","cpu"] means two distinct RPC devices on one Guest.
 	// Empty is a legacy worker whose device topology is unknown.
-	RPCDevices          []string `json:"rpc_devices,omitempty"`
-	RPCProtocolMajor    int      `json:"rpc_protocol_major,omitempty"`
-	RPCProtocolMinor    int      `json:"rpc_protocol_minor,omitempty"`
-	RPCDirectTensorCopy bool     `json:"rpc_direct_tensor_copy,omitempty"`
+	RPCDevices              []string `json:"rpc_devices,omitempty"`
+	RPCProtocolMajor        int      `json:"rpc_protocol_major,omitempty"`
+	RPCProtocolMinor        int      `json:"rpc_protocol_minor,omitempty"`
+	RPCProtocolPatch        int      `json:"rpc_protocol_patch,omitempty"`
+	RPCSourceCommit         string   `json:"rpc_source_commit,omitempty"`
+	RPCDirectTensorCopy     bool     `json:"rpc_direct_tensor_copy,omitempty"`
+	TrellisAndroidCandidate bool     `json:"trellis_android_candidate,omitempty"`
 }
 
 type Device struct {
+	BuildCommit string `json:"build_commit,omitempty"`
+	AppVersion  string `json:"app_version,omitempty"`
+
 	ID                string   `json:"id"`
 	Name              string   `json:"name"`
 	Platform          string   `json:"platform"`

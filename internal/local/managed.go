@@ -59,6 +59,7 @@ type Managed struct {
 	UnboundedStartup bool
 
 	RPCNativeScheduler bool
+	TrellisRuntime     bool
 
 	// Native RPC devices are selected by the Host before model loading.
 	// RPCDeviceNames contains registered llama.cpp names such as RPC0/RPC1;
@@ -73,6 +74,7 @@ type Managed struct {
 	endpoint       *Engine
 	idleTimer      *time.Timer
 	systemInfo     string
+	runtimeRelease func()
 	nativeActivity atomic.Pointer[nativeTrace]
 }
 
@@ -138,6 +140,22 @@ func (m *Managed) SystemInfo() string {
 }
 
 // Load starts a resident llama-server only when explicitly requested.
+// ProcessExited reports a confirmed native process exit, without polling
+// HTTP or restarting with an obsolete distributed topology.
+func (m *Managed) ProcessExited() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.processExit == nil {
+		return false
+	}
+	select {
+	case <-m.processExit.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *Managed) Load(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -172,6 +190,10 @@ func (m *Managed) ensure(ctx context.Context) error {
 			m.endpoint = nil
 		}
 	}
+	if m.runtimeRelease != nil {
+		m.runtimeRelease()
+		m.runtimeRelease = nil
+	}
 	m.nativeActivity.Store(nil)
 	if EffectiveBackend(m.Backend) == BackendLlama && (m.Binary == "" || m.Binary == "llama-server") {
 		executable, err := llamaruntime.AutoExecutable(ctx, config.DefaultDir(), m.Binary)
@@ -199,8 +221,18 @@ func (m *Managed) ensure(ctx context.Context) error {
 		}
 	}
 	meta, err := InspectGGUF(m.ModelPath)
+	if m.TrellisRuntime {
+		meta, err = InspectTrellisGGUF(m.ModelPath)
+	}
 	if err != nil {
 		return fmt.Errorf("invalid GGUF model: %w", err)
+	}
+	if m.TrellisRuntime {
+		// Revalidate at the actual load boundary even when callers bypass
+		// the dashboard or CLI preparation path.
+		if _, err := EnsureTrellisPLE(ctx, m.ModelPath, meta, nil); err != nil {
+			return err
+		}
 	}
 	if EffectiveBackend(m.Backend) == BackendLlama {
 		if err := m.validateMoE(meta); err != nil {
@@ -225,7 +257,7 @@ func (m *Managed) ensure(ctx context.Context) error {
 		return err
 	}
 	port := bind.Addr().(*net.TCPAddr).Port
-	_ = bind.Close()
+	defer bind.Close()
 	threads, err := smolmax.Threads(m.Threads, os.Getenv("NODEXLM_SMOLMAX_THREADS"))
 	if err != nil {
 		return err
@@ -242,11 +274,59 @@ func (m *Managed) ensure(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if EffectiveBackend(m.Backend) == BackendMistralRS && launch.Binary == "" {
+		binary, cpuOnly, err := llamaruntime.EnsureMistralRS(ctx, config.DefaultDir(), gpu == "all")
+		if err != nil {
+			return fmt.Errorf("mistral.rs automatic installation failed: %w", err)
+		}
+		launch.Binary = binary
+		if cpuOnly && gpu == "auto" {
+			launch.Args = append(launch.Args, "--cpu")
+		}
+	}
+	if IsOptionalCPUBackend(m.Backend) && launch.Binary == "" {
+		launch.Binary, err = llamaruntime.EnsureOptionalRuntime(ctx, config.DefaultDir(), m.Backend)
+		if err != nil {
+			return fmt.Errorf("%s automatic installation failed: %w", m.Backend, err)
+		}
+	}
+	var ollama *ollamaImport
+	if m.Backend == BackendOllama {
+		ollama, err = prepareOllamaImport(ctx, m.ModelPath)
+		if err != nil {
+			return err
+		}
+		defer ollama.file.Close()
+		defer func() {
+			if ollama.release != nil {
+				ollama.release()
+			}
+		}()
+		launch.Env = append(launch.Env, "OLLAMA_MODELS="+ollama.dir)
+	}
+	if m.Backend == BackendIK {
+		keyFile, err := os.CreateTemp("", "nodexlm-ik-key-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(keyFile.Name())
+		_, writeErr := keyFile.WriteString(launch.APIKey + "\n")
+		if err := errors.Join(writeErr, keyFile.Close()); err != nil {
+			return err
+		}
+		launch.Args = append(launch.Args, "--api-key-file", keyFile.Name())
+	}
+	// Keep the loopback port reserved during long provisioning. Release
+	// only immediately before the native process needs to bind it.
 	cmd := exec.Command(launch.Binary, launch.Args...)
 	// Bundled llama.cpp binaries load libggml.so from their own directory.
 	// Without this, startup may fail even when the --help RPC probe passed.
 	if EffectiveBackend(m.Backend) == BackendLlama {
-		smolEnv, err := smolmax.NativeEnvironment(launch.Binary, os.Getenv("NODEXLM_SMOLMAX_MODE"), meta.IsMoE, meta.ExpertCount, gpu, len(m.RPCServers))
+		mode := os.Getenv("NODEXLM_SMOLMAX_MODE")
+		if m.TrellisRuntime && mode != "" && mode != "off" {
+			return errors.New("Smolmax is not validated on the separate Trellis runtime")
+		}
+		smolEnv, err := smolmax.NativeEnvironment(launch.Binary, mode, meta.IsMoE, meta.ExpertCount, gpu, len(m.RPCServers))
 		if err != nil {
 			return fmt.Errorf("smolmax native settings: %w", err)
 		}
@@ -254,19 +334,30 @@ func (m *Managed) ensure(ctx context.Context) error {
 		cmd.Env = append(cmd.Env, smolEnv...)
 		// A candidate patch is not evidence that the pinned release uses it.
 		// Only verified bundles may automatically opt into parallel uploads.
-		if m.parallelRPCUploadEligible() && llamaruntime.BundledParallelRPCUploadsSupported() &&
+		if !m.TrellisRuntime && m.parallelRPCUploadEligible() && llamaruntime.BundledParallelRPCUploadsSupported() &&
 			os.Getenv("NODEXLM_PARALLEL_RPC_UPLOAD") == "" {
 			cmd.Env = append(cmd.Env, "NODEXLM_PARALLEL_RPC_UPLOAD=1")
 		}
+		// Trellis uses one native queue per distinct endpoint; the sealed
+		// patch marker prevents enabling uploads on an old/custom build.
+		if m.TrellisRuntime && len(m.RPCServers) > 1 &&
+			llamaruntime.TrellisParallelRPCUploadsSupported(launch.Binary) &&
+			os.Getenv("NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD") == "" {
+			cmd.Env = append(cmd.Env, "NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD=1")
+		}
 		// Coalesce only response-free small commands without a collection delay.
-		if len(m.RPCServers) > 0 && llamaruntime.BundledParallelRPCUploadsSupported() && os.Getenv("NODEXLM_RPC_BATCH_COMMANDS") == "" {
+		if !m.TrellisRuntime && len(m.RPCServers) > 0 && llamaruntime.BundledParallelRPCUploadsSupported() && os.Getenv("NODEXLM_RPC_BATCH_COMMANDS") == "" {
 			cmd.Env = append(cmd.Env, "NODEXLM_RPC_BATCH_COMMANDS=1")
 		}
 	} else {
 		if mode := os.Getenv("NODEXLM_SMOLMAX_MODE"); mode != "" && mode != "off" {
 			return errors.New("smolmax requires the llama.cpp backend")
 		}
-		cmd.Env = append(os.Environ(), launch.Env...)
+		if ollama != nil {
+			cmd.Env = ollamaEnvironment(llamaruntime.NativeEnvironment(launch.Binary), launch.Env)
+		} else {
+			cmd.Env = append(llamaruntime.NativeEnvironment(launch.Binary), launch.Env...)
+		}
 	}
 	process.KillWithParent(cmd)
 	// llama.cpp versions and GPU backends may log startup information to
@@ -280,6 +371,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 	if EffectiveBackend(m.Backend) == BackendLlama && os.Getenv("NODEXLM_NATIVE_TOKEN_TRACE") == "1" {
 		trace = &nativeTrace{}
 		cmd.Stderr = io.MultiWriter(cmd.Stderr, trace)
+	}
+	if err := bind.Close(); err != nil {
+		return err
 	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to launch %s: %w", EffectiveBackend(m.Backend), err)
@@ -332,10 +426,21 @@ func (m *Managed) ensure(ctx context.Context) error {
 			return backendIsReady(EffectiveBackend(m.Backend), res)
 		}()
 		if ready {
+			if ollama != nil {
+				if err := ollama.load(startup, endpoint, nctx, threads); err != nil {
+					stopProcess()
+					endpoint.HTTP.CloseIdleConnections()
+					return err
+				}
+			}
 			select {
 			case <-exit.done:
 				return fmt.Errorf("%s exited before becoming ready: %v; recent native output: %s", EffectiveBackend(m.Backend), exit.err, stderr.String())
 			default:
+			}
+			if ollama != nil {
+				m.runtimeRelease = ollama.release
+				ollama.release = nil
 			}
 			m.started = cmd
 			m.processExit = exit
@@ -371,6 +476,15 @@ func (m *Managed) startupContext(ctx context.Context, timeout time.Duration) (co
 func (m *Managed) stopLocked() {
 	m.nativeActivity.Store(nil)
 	if m.started != nil {
+		if m.Backend == BackendOllama && m.endpoint != nil {
+			// Ask the native scheduler to release its runner before
+			// terminating the loopback server. Bound shutdown latency.
+			unload, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = ollamaJSON(unload, m.endpoint, "/api/generate", map[string]any{
+				"model": ollamaModelID, "stream": false, "keep_alive": 0,
+			})
+			cancel()
+		}
 		_ = m.started.Process.Kill()
 		if m.processExit != nil {
 			<-m.processExit.done
@@ -378,6 +492,10 @@ func (m *Managed) stopLocked() {
 		m.started = nil
 		m.processExit = nil
 		m.endpoint = nil
+	}
+	if m.runtimeRelease != nil {
+		m.runtimeRelease()
+		m.runtimeRelease = nil
 	}
 }
 func (m *Managed) Close() {

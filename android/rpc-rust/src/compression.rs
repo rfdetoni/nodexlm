@@ -50,6 +50,36 @@ fn encode<'a>(raw: &'a [u8], buffer: &'a mut [u8]) -> &'a [u8] {
         &buffer[2..n-4]
     } else { raw }
 }
+// Per direction, matching the Host Go and Android Kotlin encoders.
+// Small control frames neither consume the skip budget nor change the streak.
+#[derive(Default)]
+struct AdaptiveEncoder {
+    misses: u8,
+    raw_frames_left: u8,
+}
+
+impl AdaptiveEncoder {
+    fn encode<'a>(&mut self, raw: &'a [u8], buffer: &'a mut [u8]) -> &'a [u8] {
+        if raw.len() < MIN_COMPRESS {
+            return raw;
+        }
+        if self.raw_frames_left > 0 {
+            self.raw_frames_left -= 1;
+            return raw;
+        }
+        let wire = encode(raw, buffer);
+        if wire.len() < raw.len() {
+            self.misses = 0;
+        } else {
+            self.misses = (self.misses + 1).min(2);
+            if self.misses == 2 {
+                self.raw_frames_left = 7;
+            }
+        }
+        wire
+    }
+}
+
 fn decode(wire: &[u8], raw: usize, buffer: &mut [u8]) -> io::Result<()> {
     if raw == 0 || raw > MAX || wire.is_empty() || wire.len() >= raw || buffer.len() <= raw { return Err(invalid()); }
     // SAFETY: z_stream permits zero initialization (null default allocators).
@@ -72,10 +102,11 @@ fn decode(wire: &[u8], raw: usize, buffer: &mut [u8]) -> io::Result<()> {
 async fn write_frames<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut r: R, mut w: W) -> io::Result<()> {
     let mut raw = vec![0; MAX];
     let mut encoded = vec![0; MAX];
+    let mut encoder = AdaptiveEncoder::default();
     loop {
         let n = r.read(&mut raw).await?;
         if n == 0 { return Ok(()); }
-        let data = encode(&raw[..n], &mut encoded);
+        let data = encoder.encode(&raw[..n], &mut encoded);
         let mut header = [0; 8];
         header[..4].copy_from_slice(&(n as u32).to_be_bytes());
         header[4..].copy_from_slice(&(data.len() as u32).to_be_bytes());
@@ -127,6 +158,36 @@ mod tests {
         assert!(decode(&trailing, MAX, &mut decoded).is_err());
         assert_eq!(encode(b"control", &mut vec![0;MAX]), b"control");
     }
+    #[test]
+    fn adaptive_encoder_skips_and_recovers() {
+        let mut seed = 19u32;
+        let random: Vec<u8> = (0..MAX)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let repeated = vec![42; MAX];
+        let mut encoded = vec![0; MAX];
+        let mut encoder = AdaptiveEncoder::default();
+        for _ in 0..2 {
+            assert_eq!(encoder.encode(&random, &mut encoded), &random[..]);
+        }
+        assert_eq!(encoder.encode(b"control", &mut encoded), b"control");
+        for _ in 0..7 {
+            assert_eq!(encoder.encode(&repeated, &mut encoded), &repeated[..]);
+        }
+        for _ in 0..2 {
+            let wire = encoder.encode(&repeated, &mut encoded);
+            assert!(wire.len() + 8 < MAX - MAX / 8);
+            let mut restored = vec![0; MAX + 1];
+            decode(wire, MAX, &mut restored).unwrap();
+            assert_eq!(&restored[..MAX], &repeated[..]);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn framed_bridge_roundtrip() {
         let (mut host, remote) = tokio::io::duplex(8192);

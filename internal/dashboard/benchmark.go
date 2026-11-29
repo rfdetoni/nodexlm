@@ -72,11 +72,42 @@ func (m *Manager) benchmarkSeriesDuration(ctx context.Context, model, nodeID str
 	m.mu.Lock()
 	settings := m.settings
 	provider := m.rpcEndpoints
+	trellisMode, trellisProvider := m.trellisRPCMode, m.trellisRPCProvider
 	stats := m.rpcStatsProvider
 	closed := m.closed || m.loading || m.unloading
 	m.mu.Unlock()
 	if closed {
 		return nil, errors.New("manager closed")
+	}
+	benchmarkPhase(ctx, "inspect", "")
+	// Inspect once before switching the cluster's signed runtime policy.
+	path, err := modelPath(m.modelDir, model)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := m.inspectInferenceGGUF(path, settings)
+	if err != nil {
+		return nil, err
+	}
+	if meta.Trellis {
+		if err := validateTrellisBenchmark(); err != nil {
+			return nil, err
+		}
+		if nodeID != "" {
+			benchmarkPhase(ctx, "runtime", "provisioning compatible Trellis Guests")
+			restore, err := startTrellisBenchmark(ctx, nodeID, trellisMode, trellisProvider)
+			if err != nil {
+				return nil, err
+			}
+			defer restore()
+			provider = trellisProvider
+		}
+	} else if nodeID != "" && trellisMode != nil {
+		if switching := trellisMode(false); switching > 0 && provider != nil && len(provider()) == 0 {
+			if err := waitRuntimeGuests(ctx, provider, 60*time.Second); err != nil {
+				return nil, err
+			}
+		}
 	}
 	var fixed *benchmarkPlacement
 	if rounds > 1 {
@@ -156,12 +187,20 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	if err != nil {
 		return InferenceSample{}, err
 	}
-	meta, err := local.InspectGGUF(path)
+	meta, err := m.inspectInferenceGGUF(path, settings)
 	if err != nil {
 		return InferenceSample{}, err
 	}
+	requested := settings
+	if meta.Trellis {
+		settings = trellisBenchmarkSettings(settings, nodeID)
+	}
 	benchmarkPhase(ctx, "memory", fmt.Sprintf("%d blocks; %.2f GiB", meta.BlockCount, float64(size)/(1<<30)))
-	hostBudget, err := m.hostBudget(settings, hardware.Collect("Host", nil))
+	profile := hardware.Collect("Host", nil)
+	if meta.Trellis {
+		profile = trellisHostProfile(profile, settings)
+	}
+	hostBudget, err := m.hostBudget(settings, profile)
 	if err != nil {
 		return InferenceSample{}, err
 	}
@@ -169,15 +208,28 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		return InferenceSample{}, errors.New("RPC benchmark requires a single inference slot")
 	}
 	if nodeID == "" {
+		if modelExceedsBudget(uint64(size), hostBudget) {
+			return InferenceSample{}, errors.New("model weights exceed Host memory budget")
+		}
 		if err = validatePlacementMemory(meta, settings, uint64(size), hostBudget, nil); err != nil {
 			return InferenceSample{}, err
 		}
 	}
 	benchmarkPhase(ctx, "runtime", "")
 	binary := m.binary
-	if local.EffectiveBackend(settings.Backend) == local.BackendMistralRS {
+	if meta.Trellis {
 		if nodeID != "" {
-			return InferenceSample{}, errors.New("mistral.rs benchmark cannot target NodexLM RPC Guests")
+			binary, _, err = llamaruntime.EnsureTrellisRPC(ctx, m.dir)
+		} else {
+			binary, err = llamaruntime.EnsureTrellis(ctx, m.dir, settings.HostGPU)
+		}
+		if err == nil {
+			benchmarkPhase(ctx, "runtime", "resolving PLE dependencies")
+			_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
+		}
+	} else if local.ManagedWholeModelBackend(local.EffectiveBackend(settings.Backend)) {
+		if nodeID != "" {
+			return InferenceSample{}, errors.New("whole-model benchmark cannot target NodexLM RPC Guests")
 		}
 		binary = ""
 	} else if nodeID != "" {
@@ -205,6 +257,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	}
 	engine := managedFromSettings(settings, binary, path, model, draftPath)
 	engine.UnboundedStartup = true
+	engine.TrellisRuntime = meta.Trellis
 	var topology string
 	var loadGuests []RPCGuest
 	benchmarkPhase(ctx, "placement", "")
@@ -259,7 +312,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 			return InferenceSample{}, errors.New("RPC placement changed")
 		}
 		benchmarkPhase(ctx, "preflight", fmt.Sprintf("%d Guest(s)", len(selection.Guests)))
-		if err = preflightRPCGuests(ctx, selection.Guests, engine.RPCServers, guests...); err != nil {
+		if err = preflightRPCGuestsRuntime(ctx, meta.Trellis, selection.Guests, engine.RPCServers, guests...); err != nil {
 			return InferenceSample{}, err
 		}
 		engine.RPCLocalLayers = layers
@@ -284,7 +337,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 				loadGuests = append(loadGuests, guest)
 				benchmarkPhase(ctx, "preflight", "1 Guest")
 				topology = guest.ID
-				if err = preflightRPCGuests(ctx, []clusterplan.Candidate{{ID: guest.ID, CapacityBytes: guest.CapacityBytes}}, engine.RPCServers, guest); err != nil {
+				if err = preflightRPCGuestsRuntime(ctx, meta.Trellis, []clusterplan.Candidate{{ID: guest.ID, CapacityBytes: guest.CapacityBytes}}, engine.RPCServers, guest); err != nil {
 					return InferenceSample{}, err
 				}
 				engine.RPCLocalLayers = 0
@@ -307,6 +360,10 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		if !found {
 			return InferenceSample{}, errors.New("requested Guest is not RPC ready")
 		}
+	}
+	if meta.Trellis {
+		// Preserve Guest ID prefixes used by the existing RPC traffic reports.
+		topology += ":trellis-cpu-host"
 	}
 	defer func() {
 		benchmarkPhase(ctx, "cleanup", "")
@@ -347,7 +404,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		}
 		sample.BenchmarkTopology = topology
 		sample.LoadMilliseconds = loadMilliseconds
-		sample.Fingerprint = m.benchmarkSignature(settings, model)
+		sample.Fingerprint = m.benchmarkSignature(requested, model)
 		return sample, nil
 	}
 	for i := 0; i < runs; i++ {
@@ -382,7 +439,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	sample.Kind = "benchmark"
 	sample.Runs = runs
 	sample.MeasuredAt = time.Now()
-	sample.Fingerprint = m.benchmarkSignature(settings, model)
+	sample.Fingerprint = m.benchmarkSignature(requested, model)
 	if sample.Fingerprint == "" {
 		return InferenceSample{}, errors.New("model changed during benchmark")
 	}

@@ -31,6 +31,7 @@ type idleTunnel struct {
 
 type relay struct {
 	nodeID                string
+	trellis               bool
 	listener              net.Listener
 	waiting               []*idleTunnel
 	ready                 chan struct{}
@@ -68,6 +69,12 @@ func NewHub() *Hub { return &Hub{nodes: make(map[string]*relay)} }
 // ServeTunnel must only be called after checking the Guest's node credential.
 // HTTP/1.1 CONNECT is hijacked so the TLS connection becomes a raw binary path.
 func (h *Hub) ServeTunnel(w http.ResponseWriter, r *http.Request, nodeID string) {
+	h.ServeRuntimeTunnel(w, r, nodeID, false)
+}
+
+// Trellis uses TCP native relays and negotiated compression by default.
+// The authenticated coordinator determines the runtime before registration.
+func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID string, trellis bool) {
 	if r.Method != http.MethodConnect {
 		http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
 		return
@@ -87,7 +94,7 @@ func (h *Hub) ServeTunnel(w http.ResponseWriter, r *http.Request, nodeID string)
 	if item == nil {
 		var ln net.Listener
 		var err error
-		if h.unix {
+		if h.unix && !trellis {
 			var dir string
 			dir, err = os.MkdirTemp("", "nodexlm-relay-")
 			if err == nil {
@@ -106,7 +113,7 @@ func (h *Hub) ServeTunnel(w http.ResponseWriter, r *http.Request, nodeID string)
 			http.Error(w, "local RPC relay unavailable", 503)
 			return
 		}
-		item = &relay{nodeID: nodeID, epoch: relayEpoch.Add(1), listener: ln, waiting: make([]*idleTunnel, 0, 8), ready: make(chan struct{}, 1), closed: make(chan struct{}), peers: make(map[net.Conn]struct{})}
+		item = &relay{nodeID: nodeID, trellis: trellis, epoch: relayEpoch.Add(1), listener: ln, waiting: make([]*idleTunnel, 0, 8), ready: make(chan struct{}, 1), closed: make(chan struct{}), peers: make(map[net.Conn]struct{})}
 		h.nodes[nodeID] = item
 		go item.accept()
 	}
@@ -294,7 +301,7 @@ func (r *relay) accept() {
 				}
 			}
 			// Tell the guest to dial its loopback-only native rpc-server.
-			marker := nativeTunnelMarker(guest, os.Getenv("NODEXLM_RPC_COMPRESSION") == "1")
+			marker := nativeTunnelMarker(guest, rpcCompressionEnabled(r.trellis))
 			if _, err := guest.Write([]byte{marker}); err != nil {
 				upstream.Close()
 				r.finish(guest)

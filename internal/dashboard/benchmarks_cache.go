@@ -37,6 +37,15 @@ func (m *Manager) benchmarkSignature(s Settings, model string) string {
 		}
 		parts = append(parts, [2]int64{part.Size(), part.ModTime().UnixNano()})
 	}
+	// Both Trellis A/B modes use the same reviewed source and separate
+	// sealed builds. Do not tie their common workload identity to whether
+	// a local-only binary has been installed (or rehash it under m.mu).
+	// The actual native topology is recorded separately in each sample.
+	if strings.Contains(strings.ToLower(model), "-nople") {
+		if ple, err := os.Stat(filepath.Join(m.modelDir, "Qwen3.8-Flash-Next-PLE-Q8_0.gguf")); err == nil {
+			parts = append(parts, [2]int64{ple.Size(), ple.ModTime().UnixNano()})
+		}
+	}
 	s.Model, s.Distributed, s.PlacementStrategy = "", false, ""
 	if s.PrimaryNode == "auto" {
 		s.PrimaryNode = ""
@@ -49,8 +58,10 @@ func (m *Manager) benchmarkSignature(s Settings, model string) string {
 		Bundle   string   `json:"bundle"`
 		Schema   int      `json:"schema"`
 
-		Parts [][2]int64 `json:"parts"`
-	}{s, info.Size(), info.ModTime().UnixNano(), llamaruntime.Version, llamaruntime.BundledRPCRelease(), 4, parts})
+		Parts      [][2]int64 `json:"parts"`
+		Trellis    string     `json:"trellis"`
+		TrellisRPC string     `json:"trellis_rpc"`
+	}{s, info.Size(), info.ModTime().UnixNano(), llamaruntime.Version, llamaruntime.BundledRPCRelease(), 6, parts, llamaruntime.TrellisSourceCommit, llamaruntime.TrellisRPCRelease})
 	if err != nil {
 		return ""
 	}

@@ -63,6 +63,22 @@ type Settings struct {
 	RPCNativeScheduler bool `json:"rpc_native_scheduler,omitempty"`
 }
 
+// Use the same preflight for the plan, benchmark and actual load.
+func (m *Manager) inspectInferenceGGUF(path string, s Settings) (local.GGUFInfo, error) {
+	if local.EffectiveBackend(s.Backend) == local.BackendLlama && (m.binary == "" || m.binary == "llama-server") {
+		meta, err := local.InspectBundledGGUF(path)
+		if !errors.Is(err, llamaruntime.ErrTrellisFormat) {
+			return meta, err
+		}
+		meta, err = local.InspectTrellisGGUF(path)
+		if err != nil {
+			return meta, err
+		}
+		return meta, nil
+	}
+	return local.InspectGGUF(path)
+}
+
 // managedFromSettings keeps native options identical for loads and benchmarks.
 // RPC placement remains a caller-specific override.
 func managedFromSettings(s Settings, binary, modelPath, alias, draftPath string) *local.Managed {
@@ -100,6 +116,7 @@ type Manager struct {
 	poolCancel            context.CancelFunc
 	mu                    sync.Mutex
 	poolMu                sync.Mutex
+	applyMu               sync.Mutex
 	residents             map[string]*Manager
 	closed                bool
 	samples               map[string]InferenceSample
@@ -131,6 +148,7 @@ type Manager struct {
 	loadRPCNodes          []string
 	loadUploadPlan        *inferenceTopology
 	loadRPCBaseline       map[string]rpcmesh.TunnelStats
+	loadedRPCSessions     map[string]rpcmesh.TunnelStats
 	rpcStatsProvider      func() map[string]rpcmesh.TunnelStats
 	loadCancel            context.CancelFunc
 	loadCancelRequested   bool
@@ -143,6 +161,8 @@ type Manager struct {
 	downloadDone          chan struct{}
 	httpClient            *http.Client
 	rpcEndpoints          func() []RPCGuest
+	trellisRPCProvider    func() []RPCGuest
+	trellisRPCMode        func(bool) int
 }
 
 func NewManager(dir, modelDir, binary string) (*Manager, error) {
@@ -152,7 +172,7 @@ func NewManager(dir, modelDir, binary string) (*Manager, error) {
 	if err := os.MkdirAll(modelDir, 0700); err != nil {
 		return nil, err
 	}
-	m := &Manager{residents: map[string]*Manager{}, samples: map[string]InferenceSample{}, admission: make(chan struct{}, 1), dir: dir, modelDir: modelDir, binary: binary, settings: Settings{Threads: min(256, max(1, hardware.PhysicalCPUCount())), ContextTokens: 2048, GPULayers: "auto", PlacementStrategy: "speed"}}
+	m := &Manager{residents: map[string]*Manager{}, samples: map[string]InferenceSample{}, admission: make(chan struct{}, 1), dir: dir, modelDir: modelDir, binary: binary, settings: Settings{Threads: min(256, max(1, hardware.PhysicalCPUCount())), ContextTokens: 2048, GPULayers: "auto", PlacementStrategy: "speed", Distributed: true}}
 	b, err := os.ReadFile(filepath.Join(dir, "runtime.json"))
 	if err == nil {
 		if err = json.Unmarshal(b, &m.settings); err != nil {
@@ -192,6 +212,12 @@ func (m *Manager) SetRPCProvider(provider func() []RPCGuest) {
 	m.rpcEndpoints = provider
 }
 
+func (m *Manager) SetTrellisRPCController(mode func(bool) int, provider func() []RPCGuest) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.trellisRPCMode, m.trellisRPCProvider = mode, provider
+}
+
 // SetRPCStatsProvider exposes only local relay counters, never RPC payloads.
 func (m *Manager) SetRPCStatsProvider(provider func() map[string]rpcmesh.TunnelStats) {
 	m.mu.Lock()
@@ -208,6 +234,14 @@ func (m *Manager) State() map[string]any {
 		phase = "idle"
 	}
 	state := map[string]any{"backend": local.EffectiveBackend(m.settings.Backend), "model": m.current, "loaded": m.engine != nil, "loading": m.loading, "phase": phase, "error": m.loadError, "in_flight": len(m.generations)}
+	if m.engine != nil && m.engine.TrellisRuntime {
+		state["backend"] = "trellis"
+		if len(m.engine.RPCServers) > 0 {
+			state["runtime_notice"] = "Experimental Trellis RPC"
+		} else {
+			state["runtime_notice"] = "Trellis Host-only"
+		}
+	}
 	if m.nativeSystemInfo != "" {
 		state["native_system_info"] = m.nativeSystemInfo
 	}
@@ -281,11 +315,19 @@ func (m *Manager) validate(s Settings) error {
 		return errors.New("Guest principal exige distribuição RPC habilitada")
 	}
 	backend := local.EffectiveBackend(s.Backend)
-	if backend != local.BackendLlama && backend != local.BackendMistralRS {
-		return errors.New("unsupported backend; select llama.cpp or mistralrs")
+	if backend != local.BackendLlama && !local.ManagedWholeModelBackend(backend) {
+		return errors.New("unsupported managed backend")
 	}
-	if backend == local.BackendMistralRS && (s.Distributed || s.RPCNativeScheduler) {
-		return errors.New("mistral.rs cannot distribute GGUF over NodexLM RPC Guests; select llama.cpp for distributed inference")
+	if local.ManagedWholeModelBackend(backend) && (s.Distributed || s.RPCNativeScheduler) {
+		return errors.New("whole-model backend cannot distribute GGUF over NodexLM RPC Guests; select llama.cpp for tensor RPC")
+	}
+	if local.IsOptionalCPUBackend(backend) {
+		if !llamaruntime.OptionalRuntimeAvailable(backend) {
+			return errors.New("no pinned runtime artifact for this platform")
+		}
+		if s.HostGPU != "cpu" || s.GPULayers != "0" {
+			return errors.New("managed optional CPU backend requires host_gpu=cpu and gpu_layers=0")
+		}
 	}
 	if s.Threads < 1 || s.Threads > 256 || s.ContextTokens < 256 || s.ContextTokens > 262144 || s.MoECPULayers < 0 || s.MoECPULayers > 1024 || s.MoECacheMiB < 0 || s.MoECacheMiB > 65536 || s.MoECPU && s.MoECPULayers > 0 || (s.PlacementStrategy != "" && s.PlacementStrategy != "capacity" && s.PlacementStrategy != "speed") {
 		return errors.New("invalid runtime limits or conflicting MoE settings")
@@ -421,16 +463,12 @@ func (m *Manager) StartLoad() error {
 	m.mu.Lock()
 	distributed := m.settings.Distributed
 	m.mu.Unlock()
-	limit := 30 * time.Minute
-	if distributed {
-		limit = 90 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithCancel(context.Background())
 	if err := m.beginLoad(cancel); err != nil {
 		cancel()
 		return err
 	}
-	slog.Info("Model load accepted", "distributed", distributed, "timeout_minutes", int(limit.Minutes()))
+	slog.Info("Model load accepted", "distributed", distributed)
 	go func() {
 		defer cancel()
 		m.runLoad(ctx)
@@ -505,7 +543,10 @@ func (m *Manager) runLoad(ctx context.Context) error {
 	defer m.poolMu.Unlock()
 	err := ctx.Err()
 	if err == nil {
-		err = m.load(ctx)
+		err = m.loadWithReplanning(ctx)
+	}
+	if err != nil {
+		m.resetTrellisRPC()
 	}
 	m.mu.Lock()
 	duration := time.Since(m.loadStartedAt)
@@ -550,7 +591,7 @@ func (m *Manager) setPhase(phase string) {
 	slog.Info("Model load phase", "phase", phase)
 }
 
-func (m *Manager) load(ctx context.Context) error {
+func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	m.mu.Lock()
 	// Recheck after admission: an additional load may have completed while
 	// this primary load was waiting for poolMu.
@@ -560,6 +601,7 @@ func (m *Manager) load(ctx context.Context) error {
 	}
 	s := m.settings
 	provider := m.rpcEndpoints
+	trellisMode, trellisProvider := m.trellisRPCMode, m.trellisRPCProvider
 	m.mu.Unlock()
 	path, err := modelPath(m.modelDir, s.Model)
 	if err != nil {
@@ -568,13 +610,38 @@ func (m *Manager) load(ctx context.Context) error {
 	if _, err = os.Stat(path); err != nil {
 		return err
 	}
-	meta, err := local.InspectGGUF(path)
+	meta, err := m.inspectInferenceGGUF(path, s)
 	if err != nil {
 		return err
 	}
-	if local.EffectiveBackend(s.Backend) != local.BackendMistralRS && (m.binary == "" || m.binary == "llama-server") {
-		if err := llamaruntime.ValidateArchitecture(meta.Architecture); err != nil {
-			return err
+	requestedHostGPU, requestedGPULayers := s.HostGPU, s.GPULayers
+	expectedTrellisGuests := 0
+	if meta.Trellis {
+		distributed := s.Distributed
+		s = trellisHostSettings(s)
+		if distributed && trellisMode != nil && trellisProvider != nil {
+			expectedTrellisGuests = trellisMode(true)
+		}
+		if expectedTrellisGuests > 0 {
+			s.Distributed = true
+			s.HostGPU = "cpu"
+			s.GPULayers = "auto"
+			provider = trellisProvider
+			m.setPhase("provisioning_trellis_guests")
+			// Provisioning is cancellable, and stock workers cannot enter
+			// this provider even while their native processes are switching.
+			if err := waitTrellisGuests(ctx, provider); err != nil {
+				return err
+			}
+		} else if trellisMode != nil {
+			trellisMode(false)
+		}
+	} else if trellisMode != nil {
+		if switching := trellisMode(false); s.Distributed && switching > 0 && provider != nil && len(provider()) == 0 {
+			m.setPhase("restoring_stock_guests")
+			if err := waitRuntimeGuests(ctx, provider, 60*time.Second); err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 	}
 	rpcEndpoints := []string(nil)
@@ -591,7 +658,7 @@ func (m *Manager) load(ctx context.Context) error {
 		// independently of a previously saved capacity strategy.
 		var guests []RPCGuest
 		if provider != nil {
-			guests = provider()
+			guests = filterRPCGuests(provider(), excluded)
 		}
 		model := meta
 		if model.BlockCount == 0 {
@@ -602,11 +669,29 @@ func (m *Manager) load(ctx context.Context) error {
 			return err
 		}
 		name, _ := os.Hostname()
-		hostCapacity, budgetErr := m.hostBudget(s, hardware.Collect(name, nil))
+		profile := hardware.Collect(name, nil)
+		if meta.Trellis {
+			profile = trellisHostProfile(profile, s)
+		}
+		hostCapacity, budgetErr := m.hostBudget(s, profile)
 		if budgetErr != nil {
 			return budgetErr
 		}
 		selection, selectErr := m.chooseRPC(s, model, uint64(size), hostCapacity, guests)
+		if selectErr != nil && expectedTrellisGuests > 0 && len(guests) < expectedTrellisGuests {
+			m.setPhase("provisioning_trellis_guests")
+			// A slow-to-start compatible Guest may be required for the
+			// capacity plan. Reevaluate as provisioning progresses.
+			waitErr := waitRuntimeCondition(ctx, 20*time.Minute, func() bool {
+				guests = filterRPCGuests(provider(), excluded)
+				selection, selectErr = m.chooseRPC(s, model, uint64(size), hostCapacity, guests)
+				return selectErr == nil || len(guests) >= expectedTrellisGuests
+			})
+			if waitErr != nil {
+				return errors.Join(selectErr, waitErr)
+			}
+			m.setPhase("selecting_guests")
+		}
 		if selectErr != nil {
 			return selectErr
 		}
@@ -632,13 +717,13 @@ func (m *Manager) load(ctx context.Context) error {
 			"available_guests", len(guests), "host_layers", localLayers, "total_layers", model.BlockCount,
 			"strategy", effectivePlacementStrategy(s.PlacementStrategy), "using_rpc", len(selection.Guests) > 0,
 			"rpc_devices", devicePlacement.DeviceArg(), "device_modes", devicePlacement.Modes,
-			"parallel_rpc_upload", len(selection.Guests) > 1 && llamaruntime.BundledParallelRPCUploadsSupported())
+			"parallel_rpc_upload", !meta.Trellis && len(selection.Guests) > 1 && llamaruntime.BundledParallelRPCUploadsSupported())
 		m.mu.Lock()
 		m.loadRPCNodes = selectedIDs
 		m.mu.Unlock()
 		if len(rpcEndpoints) > 0 {
 			m.setPhase("verifying_rpc_guests")
-			if err := preflightRPCGuests(ctx, selection.Guests, rpcEndpoints, guests...); err != nil {
+			if err := preflightRPCGuestsRuntime(ctx, meta.Trellis, selection.Guests, rpcEndpoints, guests...); err != nil {
 				return err
 			}
 			// HELLO and DEVICE_COUNT are not model tensor uploads. Reset the
@@ -658,22 +743,44 @@ func (m *Manager) load(ctx context.Context) error {
 			return sizeErr
 		}
 		name, _ := os.Hostname()
-		hostCapacity, budgetErr := m.hostBudget(s, hardware.Collect(name, nil))
+		profile := hardware.Collect(name, nil)
+		if meta.Trellis {
+			profile = trellisHostProfile(profile, s)
+		}
+		hostCapacity, budgetErr := m.hostBudget(s, profile)
 		if budgetErr != nil {
 			return budgetErr
 		}
 		loadedMeta, loadedSize, loadedBudget = meta, uint64(size), hostCapacity
+		if modelExceedsBudget(uint64(size), hostCapacity) {
+			return errors.New("model weights exceed Host memory budget; compatible distributed workers are required")
+		}
 		if inspectErr := validatePlacementMemory(meta, s, uint64(size), hostCapacity, nil); inspectErr != nil {
+			if meta.Trellis {
+				return fmt.Errorf("Trellis requires matching RPC Guests, unavailable in this release; Host-only memory admission: %w", inspectErr)
+			}
 			return inspectErr
 		}
 	}
 	m.setPhase("resolving_runtime")
-	var resolved string
+	var resolved, trellisHostDevice string
 	// Speed preference may legitimately choose Host-only while the user
 	// keeps distributed capability enabled in settings.
 	usingRPC := s.Distributed && len(rpcEndpoints) > 0
-	if local.EffectiveBackend(s.Backend) == local.BackendMistralRS {
-		// This opt-in backend is separately resolved by local.Managed.
+	if meta.Trellis {
+		if usingRPC {
+			resolved, s.HostGPU, trellisHostDevice, err = resolveTrellisHostRPC(ctx, m.dir, requestedHostGPU,
+				requestedGPULayers, s, meta, localLayers, devicePlacement)
+		} else {
+			m.resetTrellisRPC()
+			resolved, err = llamaruntime.EnsureTrellis(ctx, m.dir, s.HostGPU)
+		}
+		if err == nil {
+			m.setPhase("resolving_model_dependencies")
+			_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
+		}
+	} else if local.ManagedWholeModelBackend(local.EffectiveBackend(s.Backend)) {
+		// Whole-model backends are separately resolved by local.Managed.
 		resolved = ""
 	} else if usingRPC && (m.binary == "" || m.binary == "llama-server") {
 		resolved, _, err = llamaruntime.EnsureDistributed(ctx, m.dir, effectiveHostRuntimeBackend(s.HostGPU))
@@ -687,14 +794,17 @@ func (m *Manager) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if s.HostGPU == "cuda" && s.GPULayers != "0" && discoverHostGPU(ctx, resolved, "cuda") == "" {
+	if s.HostGPU == "cuda" && s.GPULayers != "0" && trellisHostDevice == "" && discoverHostGPU(ctx, resolved, "cuda") == "" {
 		return errors.New("explicit CUDA requires exactly one initialized native CUDA device; use CUDA_VISIBLE_DEVICES to select it")
 	}
 	if usingRPC && !llamaruntime.SupportsRPC(ctx, resolved) {
 		return errors.New("llama-server was built without GGML_RPC; use the bundled RPC runtime")
 	}
 	if usingRPC && len(devicePlacement.Devices) > 0 && localLayers > 0 && s.GPULayers != "0" {
-		device := discoverHostGPU(ctx, resolved, s.HostGPU)
+		device := trellisHostDevice
+		if !meta.Trellis {
+			device = discoverHostGPU(ctx, resolved, s.HostGPU)
+		}
 		devicePlacement, localLayers = withHostGPU(devicePlacement, localLayers, modelBlocks, s.HostGPU, device, s.GPULayers)
 	}
 	draftPath, err := m.resolveDraftModel(s)
@@ -703,6 +813,10 @@ func (m *Manager) load(ctx context.Context) error {
 	}
 	m.setPhase("loading_model")
 	engine := managedFromSettings(s, resolved, path, s.Model, draftPath)
+	engine.TrellisRuntime = meta.Trellis
+	if meta.Trellis {
+		engine.UnboundedStartup = true
+	}
 	if usingRPC {
 		engine.RPCServers = rpcEndpoints
 		engine.RPCLocalLayers = localLayers
@@ -718,6 +832,16 @@ func (m *Manager) load(ctx context.Context) error {
 	loadFingerprint := m.benchmarkSignature(s, s.Model)
 	if err = engine.Load(ctx); err != nil {
 		engine.Close()
+		m.mu.Lock()
+		stats := m.rpcStatsProvider
+		baseline := m.loadRPCBaseline
+		nodes := append([]string(nil), m.loadRPCNodes...)
+		m.mu.Unlock()
+		if stats != nil && ctx.Err() == nil {
+			if failed := lostRPCGuests(nodes, baseline, stats(), false); len(failed) > 0 {
+				return &rpcPlacementFailure{guests: failed, cause: err}
+			}
+		}
 		return err
 	}
 	systemInfo := engine.SystemInfo()
@@ -731,6 +855,10 @@ func (m *Manager) load(ctx context.Context) error {
 		return errors.New("model load cancelled")
 	}
 	m.engine = engine
+	m.loadedRPCSessions = nil
+	if usingRPC && m.rpcStatsProvider != nil {
+		m.loadedRPCSessions = m.rpcStatsProvider()
+	}
 	m.loadedTopology = buildInferenceTopology(s, loadedMeta, loadedSize, loadedBudget, loadedSelection, loadedGuests, devicePlacement, engine)
 	m.loadUploadPlan = nil
 	m.activityWindow = nil
@@ -760,17 +888,21 @@ func (m *Manager) Unload() {
 	m.mu.Lock()
 	engine := m.engine
 	m.engine = nil
+	m.loadedRPCSessions = nil
 	m.loadedTopology = nil
 	m.activityWindow = nil
 	m.nativeSystemInfo = ""
 	m.current = ""
 	m.loadPhase = "idle"
 	m.loadError = ""
-	m.unloading = false
 	m.mu.Unlock()
 	if engine != nil {
 		engine.Close()
+		m.resetTrellisRPC()
 	}
+	m.mu.Lock()
+	m.unloading = false
+	m.mu.Unlock()
 }
 func (m *Manager) Generate(ctx context.Context, req protocol.ChatRequest) (string, error) {
 

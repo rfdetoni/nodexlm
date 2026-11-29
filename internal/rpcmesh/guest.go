@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -89,7 +88,9 @@ func Connect(ctx context.Context, client *netclient.Client, rpcAddress string) e
 	}
 	req.Header.Set("Authorization", "Bearer "+client.Token)
 	req.Header.Set("X-Nodex-Node", client.NodeID)
-	compression := os.Getenv("NODEXLM_RPC_COMPRESSION") == "1"
+	// Advertise support without forcing compression on stock Hosts.
+	// The authenticated Host selects the marker and may disable it.
+	compression := rpcCompressionEnabled(true)
 	caps := "directional-v1"
 	if compression {
 		caps += ",deflate-v1"
@@ -116,6 +117,9 @@ func Connect(ctx context.Context, client *netclient.Client, rpcAddress string) e
 		default:
 			return fmt.Errorf("RPC tunnel refused: HTTP %d", response.StatusCode)
 		}
+	}
+	if client.OnReady != nil {
+		client.OnReady()
 	}
 	// The relay intentionally remains idle until model loading requests a slot.
 	if err = secured.SetDeadline(time.Time{}); err != nil {

@@ -182,6 +182,9 @@ func fetchPublishedRPC(ctx context.Context, home, backend, baseURL string) (stri
 		(executable(payload, "ggml-rpc-server") == "" && executable(payload, "rpc-server") == "") {
 		return "", "", errors.New("verified RPC runtime archive has no matching server pair")
 	}
+	if err := sealRuntimeCache(payload); err != nil {
+		return "", "", err
+	}
 	if err := os.Rename(payload, dest); err != nil {
 		if server, rpc, existingErr := installedDistributed(home, backend); existingErr == nil {
 			return server, rpc, nil

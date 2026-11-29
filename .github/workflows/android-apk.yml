@@ -17,6 +17,10 @@ on:
       - 'internal/llamaruntime/revision.json'
       - 'internal/llamaruntime/patches/unix-rpc.patch'
       - 'internal/llamaruntime/patches/arm32-rpc-wire.patch'
+      - 'scripts/build-android-trellis-candidate.sh'
+      - 'internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch'
+      - 'internal/llamaruntime/patches/trellis-android-unix.patch'
+      - 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp'
       - 'scripts/apply-rpc-patch.cmake'
       - 'scripts/verify-android-pages.sh'
       - 'scripts/fetch-android-tokenizer.py'
@@ -26,9 +30,25 @@ on:
     branches: [main]
     paths:
       - 'android/**'
+      - 'cmd/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'install.sh'
+      - '.github/workflows/desktop-binaries.yml'
+      - 'scripts/test-dashboard-models.cjs'
+      - 'scripts/test-install.sh'
+      - 'scripts/sbom.py'
+      - 'scripts/package-*.py'
+      - 'scripts/sign-windows.ps1'
+      - 'scripts/finalize-release.py'
       - 'internal/llamaruntime/revision.json'
       - 'internal/llamaruntime/patches/unix-rpc.patch'
       - 'internal/llamaruntime/patches/arm32-rpc-wire.patch'
+      - 'scripts/build-android-trellis-candidate.sh'
+      - 'internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch'
+      - 'internal/llamaruntime/patches/trellis-android-unix.patch'
+      - 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp'
       - 'scripts/apply-rpc-patch.cmake'
       - 'scripts/verify-android-pages.sh'
       - 'scripts/fetch-android-tokenizer.py'
@@ -69,7 +89,7 @@ jobs:
           else
             native="$(python3 scripts/native-revision-changed.py --android)"
             app_changes="$(git diff --name-only HEAD^ HEAD -- android/ internal/llamaruntime/patches/unix-rpc.patch internal/llamaruntime/patches/arm32-rpc-wire.patch scripts/apply-rpc-patch.cmake scripts/verify-android-pages.sh scripts/fetch-android-tokenizer.py scripts/native-revision-changed.py .github/workflows/android-apk.yml)"
-            if [[ "$native" == "true" || -n "$app_changes" ]]; then
+            if [[ "$native" == "true" || -n "$app_changes" || "$GITHUB_REF" == refs/heads/main ]]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
               {
                 echo '### Android APK build requested'
@@ -224,7 +244,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/nodexlm-ccache
-          key: android-native-v1-${{ runner.os }}-ndk27-${{ hashFiles('internal/llamaruntime/revision.json', 'internal/llamaruntime/patches/unix-rpc.patch', 'internal/llamaruntime/patches/arm32-rpc-wire.patch', 'android/app/src/main/cpp/**', 'android/app/build.gradle.kts', 'scripts/apply-rpc-patch.cmake') }}
+          key: android-native-v1-${{ runner.os }}-ndk27-${{ hashFiles('internal/llamaruntime/revision.json', 'internal/llamaruntime/patches/unix-rpc.patch', 'internal/llamaruntime/patches/arm32-rpc-wire.patch', 'android/app/src/main/cpp/**', 'android/app/build.gradle.kts', 'scripts/apply-rpc-patch.cmake', 'scripts/build-android-trellis-candidate.sh', 'internal/llamaruntime/patches/trellis-*.patch', 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp') }}
           restore-keys: |
             android-native-v1-${{ runner.os }}-ndk27-
       - name: Gradle 8.11.1
@@ -290,11 +310,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           gradle --no-daemon --max-workers=2 \
             -PnodexVersionName='${{ steps.version.outputs.name }}' \
             -PnodexVersionCode='${{ steps.version.outputs.code }}' \
             -PnodexRustRpc='true' \
             -PnodexKleidiAi='true' \
+            -PnodexTrellis=true \
             :app:assembleDebug
 
       - name: Verify debug APK and native library
@@ -306,7 +328,7 @@ jobs:
           test -s "$apk"
           apk_entries="$(unzip -Z1 "$apk")"
           for abi in armeabi-v7a arm64-v8a; do
-            for lib in libnodexlm.so libnodexlm_rpc.so libdjl_tokenizer.so libonnxruntime.so libonnxruntime4j_jni.so; do
+            for lib in libnodexlm.so libnodexlm_rpc.so libdjl_tokenizer.so libonnxruntime.so libonnxruntime4j_jni.so libnodexlm_trellis_worker.so libnodexlm_trellis_selftest.so; do
               grep -Fqx "lib/${abi}/${lib}" <<< "$apk_entries" || { echo "::error::Missing $abi/$lib"; exit 1; }
             done
           done

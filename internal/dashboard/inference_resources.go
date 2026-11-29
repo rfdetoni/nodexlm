@@ -39,7 +39,7 @@ func validateInferenceResources(s Settings) error {
 	if s.Distributed && (s.LoadMode == "none" || s.LoadMode == "dio" || s.LoadMode == "mlock") {
 		return errors.New("distributed loading requires an mmap-compatible load_mode")
 	}
-	if local.EffectiveBackend(s.Backend) == local.BackendMistralRS &&
+	if local.ManagedWholeModelBackend(local.EffectiveBackend(s.Backend)) &&
 		(s.ThreadsBatch != 0 || s.PromptCacheMiB != 0 || s.LoadMode != "" && s.LoadMode != "auto" || s.LazyMode != "" && s.LazyMode != "auto" || s.NUMA != "") {
 		return errors.New("selected inference resource options require llama.cpp")
 	}

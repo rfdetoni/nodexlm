@@ -28,6 +28,10 @@ def main():
             "android/settings.gradle.kts",
             "android/gradle.properties",
             "scripts/apply-rpc-patch.cmake",
+            "scripts/build-android-trellis-candidate.sh",
+            "internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch",
+            "internal/llamaruntime/patches/trellis-android-unix.patch",
+            "internal/llamaruntime/testdata/trellis-rpc-tensors.cpp",
             "scripts/verify-android-pages.sh",
             "scripts/fetch-android-tokenizer.py",
             "scripts/native-revision-changed.py",
@@ -44,7 +48,7 @@ def main():
         # A shallow history or newly added manifest is not proof of sameness.
         print("true")
         return
-    identity = ("version", "commit", "unix_rpc", "rpc_protocol_major", "rpc_protocol_minor")
+    identity = ("version", "commit", "unix_rpc", "rpc_protocol_major", "rpc_protocol_minor", "rpc_protocol_patch")
     print("true" if changed or any(old.get(k) != current.get(k) for k in identity) else "false")
 
 

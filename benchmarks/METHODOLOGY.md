@@ -49,3 +49,20 @@ devices; warmup/load energy, if included, lowers the reported efficiency.
 Host and Guest hardware snapshots before/after are not peaks; thermal status
 is an Android status category, not degrees Celsius. No missing measurements
 are replaced by zero.
+
+## Independent A/B cycles
+
+On an idle enrolled lab, run:
+
+```sh
+python3 scripts/benchmark-lab.py --model tiny.gguf --runs 3 --cluster-rounds 3 --output-dir reports/lab-ab
+```
+
+Set NODEXLM_ADMIN_TOKEN in the environment. The output parent must exist; the
+script never overwrites an existing output directory. It alternates Host/cluster
+order between independent loads, preserves completed cycles on measurement
+failure and reports median/min/max/MAD rather than treating a small sample as p95.
+Use --cluster-only if the model cannot fit the Host. Compare model shard SHA-256
+and physical metadata separately; this harness does not establish physical GPU
+support or benchmark whole-model remote adapters. No raw relay IDs, diagnostics
+or credentials are exported by this harness.

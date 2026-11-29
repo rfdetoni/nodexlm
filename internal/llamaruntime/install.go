@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/safedownload"
 )
 
 // A reviewed, immutable upstream release and per-artifact checksums.
@@ -49,7 +51,7 @@ func Backend(requested string) (string, error) {
 	return requested, nil
 }
 func installDir(home, backend string) string {
-	return filepath.Join(home, "runtimes", "llama.cpp", Version, runtime.GOOS+"-"+runtime.GOARCH, backend)
+	return filepath.Join(home, "runtimes", "llama.cpp", Version, runtime.GOOS+"-"+runtime.GOARCH, backend+"-sealed-v1")
 }
 func exe(name string) string {
 	if runtime.GOOS == "windows" {
@@ -80,6 +82,9 @@ func Installed(home, backend string) (string, string, error) {
 		return "", "", err
 	}
 	dir := installDir(home, b)
+	if err := verifyRuntimeCache(dir); err != nil {
+		return "", "", err
+	}
 	server := executable(dir, "llama-server")
 	if server == "" {
 		return "", "", os.ErrNotExist
@@ -104,7 +109,15 @@ func Ensure(ctx context.Context, home, backend string) (string, string, error) {
 		return EnsureDistributed(ctx, home, b)
 	}
 	dir := installDir(home, b)
-	if err = os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+	unlock, err := lockRuntimeInstall(dir)
+	if err != nil {
+		return "", "", err
+	}
+	defer unlock()
+	if server, rpc, err := Installed(home, b); err == nil {
+		return server, rpc, nil
+	}
+	if err := quarantineRuntimeCache(dir); err != nil {
 		return "", "", err
 	}
 	// Atomic directory installation: concurrent installers never overwrite a live runtime.
@@ -164,6 +177,9 @@ func Ensure(ctx context.Context, home, backend string) (string, string, error) {
 	if executable(payload, "llama-server") == "" {
 		return "", "", errors.New("downloaded artifact has no llama-server binary")
 	}
+	if err := sealRuntimeCache(payload); err != nil {
+		return "", "", err
+	}
 	if err = os.Rename(payload, dir); err != nil {
 		if srv, rpc, existingErr := Installed(home, b); existingErr == nil {
 			return srv, rpc, nil
@@ -220,7 +236,11 @@ func extractTar(r io.Reader, root string) error {
 		return err
 	}
 	defer gz.Close()
-	t := tar.NewReader(gz)
+	return extractTarStream(gz, root, 2<<30)
+}
+
+func extractTarStream(r io.Reader, root string, maxExpanded int64) error {
+	t := tar.NewReader(r)
 	var total int64
 	regular := make(map[string]bool)
 	aliases := make(map[string]string)
@@ -265,6 +285,12 @@ func extractTar(r io.Reader, root string) error {
 		if err != nil {
 			return err
 		}
+		// Some upstream tarballs explicitly include the archive root.
+		// Only the directory entry itself is harmless; files/links named
+		// "." still fail securePath.
+		if h.Typeflag == tar.TypeDir && (h.Name == "." || h.Name == "./") {
+			continue
+		}
 		extracted, err := securePath(root, h.Name)
 		if err != nil {
 			return err
@@ -283,7 +309,7 @@ func extractTar(r io.Reader, root string) error {
 				return errors.New("oversized archive entry")
 			}
 			total += h.Size
-			if total > 2<<30 {
+			if total > maxExpanded {
 				return errors.New("runtime archive expanded size limit exceeded")
 			}
 			if aliases[name] != "" || regular[name] {
@@ -321,6 +347,10 @@ func extractTar(r io.Reader, root string) error {
 }
 
 func extractZip(f *os.File, root string) error {
+	return extractZipBounded(f, root, 2<<30)
+}
+
+func extractZipBounded(f *os.File, root string, maxExpanded uint64) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -347,8 +377,11 @@ func extractZip(f *os.File, root string) error {
 			}
 			continue
 		}
+		if item.UncompressedSize64 > maxExpanded-total {
+			return errors.New("runtime archive expanded size limit exceeded")
+		}
 		total += item.UncompressedSize64
-		if total > 2<<30 {
+		if total > maxExpanded {
 			return errors.New("runtime archive expanded size limit exceeded")
 		}
 		rd, err := item.Open()
@@ -417,8 +450,18 @@ func distributedDir(home, backend string) string {
 	return dir
 }
 
+func lockRuntimeInstall(dir string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+		return nil, err
+	}
+	return safedownload.LockTransfer(dir + ".lock")
+}
+
 func installedDistributed(home, backend string) (string, string, error) {
 	dir := distributedDir(home, backend)
+	if err := verifyRuntimeCache(dir); err != nil {
+		return "", "", err
+	}
 	server := executable(dir, "llama-server")
 	rpc := executable(dir, "ggml-rpc-server")
 	if rpc == "" {
@@ -437,6 +480,21 @@ func EnsureDistributed(ctx context.Context, home, requested string) (string, str
 	if server, rpc, err := installedDistributed(home, backend); err == nil && (!UnixRPCBundles() || SupportsUnixRPC(ctx, server)) {
 		slog.Info("Using cached verified RPC runtime", "backend", backend, "version", Version)
 		return server, rpc, nil
+	}
+	dest := distributedDir(home, backend)
+	unlock, err := lockRuntimeInstall(dest)
+	if err != nil {
+		return "", "", err
+	}
+	defer unlock()
+	if server, rpc, err := installedDistributed(home, backend); err == nil && (!UnixRPCBundles() || SupportsUnixRPC(ctx, server)) {
+		return server, rpc, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	if err := quarantineRuntimeCache(dest); err != nil {
+		return "", "", err
 	}
 	// Prefer a ready-to-run, pinned RPC pair: ordinary Linux Guests should not
 	// need CMake, a compiler or root access just to join a trusted cluster.
@@ -492,8 +550,8 @@ func EnsureDistributed(ctx context.Context, home, requested string) (string, str
 	if _, err := exec.LookPath("git"); err != nil {
 		return "", "", errors.New("RPC runtime needs git to retrieve pinned llama.cpp source")
 	}
-	dest := distributedDir(home, backend)
-	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+	// A downloaded but incompatible candidate must not mask the source build.
+	if err := quarantineRuntimeCache(dest); err != nil {
 		return "", "", err
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(dest), ".build-rpc-")
@@ -548,6 +606,9 @@ func EnsureDistributed(ctx context.Context, home, requested string) (string, str
 	bin := filepath.Join(build, "bin")
 	if executable(bin, "llama-server") == "" || (executable(bin, "ggml-rpc-server") == "" && executable(bin, "rpc-server") == "") {
 		return "", "", errors.New("upstream RPC build did not produce both required programs")
+	}
+	if err := sealRuntimeCache(bin); err != nil {
+		return "", "", err
 	}
 	if err := os.Rename(bin, dest); err != nil {
 		if s, p, e := installedDistributed(home, backend); e == nil {

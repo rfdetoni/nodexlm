@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,10 @@ import (
 const (
 	BackendLlama     = "llama.cpp"
 	BackendMistralRS = "mistralrs"
+	BackendLlamafile = "llamafile"
+	BackendKoboldCPP = "koboldcpp"
+	BackendIK        = "ik_llama.cpp"
+	BackendOllama    = "ollama"
 )
 
 func EffectiveBackend(name string) string {
@@ -29,6 +34,15 @@ func EffectiveBackend(name string) string {
 		return BackendLlama
 	}
 	return name
+}
+
+// ManagedWholeModelBackend identifies adapters with no shared tensor ABI.
+func ManagedWholeModelBackend(name string) bool {
+	return name == BackendMistralRS || IsOptionalCPUBackend(name)
+}
+
+func IsOptionalCPUBackend(name string) bool {
+	return name == BackendLlamafile || name == BackendKoboldCPP || name == BackendIK || name == BackendOllama
 }
 
 type backendLaunchSpec struct {
@@ -50,6 +64,34 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 			return backendLaunchSpec{}, fmt.Errorf("generate inference credential: %w", err)
 		}
 		args := m.args(port, nctx, threads, gpu, meta.BlockCount)
+		if m.TrellisRuntime {
+			if len(m.RPCServers) > 0 && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_RPC") != "1" {
+				return backendLaunchSpec{}, errors.New("Trellis RPC requires the experimental Host flag")
+			}
+			if m.SpeculativeMode != "" && m.SpeculativeMode != "off" {
+				return backendLaunchSpec{}, errors.New("Trellis adapter requires speculation off until validated")
+			}
+			if m.ParallelSlots > 1 || m.MoECacheMiB != 0 || m.MoECacheCPUShare != 0 {
+				return backendLaunchSpec{}, errors.New("Trellis adapter requires one slot and no NodexLM-specific MoE cache")
+			}
+			ple, err := TrellisPLE(m.ModelPath, meta)
+			if err != nil {
+				return backendLaunchSpec{}, err
+			}
+			if ple != "" {
+				args = append(args, "--ple", ple)
+				// The fork gathers PLE rows on the Host, then uploads the
+				// required embeddings into the graph. Do not distribute the
+				// complete sidecar to every RPC Guest.
+				if m.LazyMode == "" || m.LazyMode == "auto" {
+					mode := "on"
+					if len(m.RPCServers) > 0 && runtime.GOOS != "windows" {
+						mode = "on-direct"
+					}
+					args = append(args, "--lazy-mode", mode)
+				}
+			}
+		}
 		mode := os.Getenv("NODEXLM_SMOLMAX_MODE")
 		if mode == "moe" || mode == "stream" {
 			if m.VisionProjectorPath != "" {
@@ -80,11 +122,13 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 			args = append(args, "--embedding")
 		}
 		timeout := 90 * time.Second
-		if len(m.RPCServers) > 0 {
+		if len(m.RPCServers) > 0 || m.TrellisRuntime {
 			timeout = 75 * time.Minute
 		}
 		return backendLaunchSpec{Binary: m.Binary, Args: args, Env: []string{"LLAMA_API_KEY=" + key},
 			APIKey: key, ReadyPath: "/health", Timeout: timeout}, nil
+	case BackendLlamafile, BackendKoboldCPP, BackendIK, BackendOllama:
+		return m.optionalBackendLaunch(port, nctx, threads, gpu, meta)
 	case BackendMistralRS:
 		if m.VisionProjectorPath != "" {
 			return backendLaunchSpec{}, errors.New("vision projector is supported only by llama.cpp")
@@ -116,12 +160,15 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 		if binary == "" {
 			binary = os.Getenv("NODEXLM_MISTRALRS_BIN")
 		}
-		if binary == "" {
-			binary = "mistralrs"
-		}
-		resolved, err := exec.LookPath(binary)
-		if err != nil {
-			return backendLaunchSpec{}, fmt.Errorf("mistral.rs binary unavailable (%s): %w", binary, err)
+		// Empty means the managed launcher provisions a reviewed artifact
+		// after all backend/model options have passed validation.
+		resolved := ""
+		if binary != "" {
+			var err error
+			resolved, err = exec.LookPath(binary)
+			if err != nil {
+				return backendLaunchSpec{}, fmt.Errorf("mistral.rs binary unavailable (%s): %w", binary, err)
+			}
 		}
 		// See docs.mistralrs.dev/reference/cli/serve; default host is
 		// 0.0.0.0, so the explicit 127.0.0.1 is security critical.
@@ -143,6 +190,12 @@ func backendIsReady(backend string, response *http.Response) bool {
 	if response.StatusCode != http.StatusOK {
 		return false
 	}
+	if backend == BackendOllama {
+		var version struct {
+			Version string `json:"version"`
+		}
+		return json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&version) == nil && version.Version == "0.40.19"
+	}
 	if backend != BackendMistralRS {
 		return true
 	}
@@ -163,15 +216,24 @@ func backendIsReady(backend string, response *http.Response) bool {
 }
 
 func (m *Managed) normalizeModel(req *protocol.ChatRequest) {
-	if EffectiveBackend(m.Backend) == BackendMistralRS {
+	switch EffectiveBackend(m.Backend) {
+	case BackendMistralRS:
 		req.Model = "default"
+	case BackendOllama:
+		req.Model = ollamaModelID
 	}
 }
 
 // Rewrite only the model identifier inside authenticated user requests. Do not
 // modify tools/messages or expose the upstream, unauthenticated HTTP API.
 func (m *Managed) normalizeOpenAI(body []byte) ([]byte, error) {
-	if EffectiveBackend(m.Backend) != BackendMistralRS {
+	var model string
+	switch EffectiveBackend(m.Backend) {
+	case BackendMistralRS:
+		model = "default"
+	case BackendOllama:
+		model = ollamaModelID
+	default:
 		return body, nil
 	}
 	var payload map[string]json.RawMessage
@@ -181,6 +243,63 @@ func (m *Managed) normalizeOpenAI(body []byte) ([]byte, error) {
 	if payload == nil {
 		return nil, errors.New("OpenAI request must be a JSON object")
 	}
-	payload["model"] = json.RawMessage(`"default"`)
+	payload["model"], _ = json.Marshal(model)
 	return json.Marshal(payload)
+}
+
+func (m *Managed) optionalBackendLaunch(port, nctx, threads int, gpu string, meta GGUFInfo) (backendLaunchSpec, error) {
+	if len(m.RPCServers) != 0 || m.TrellisRuntime || meta.Trellis || m.VisionProjectorPath != "" ||
+		m.ParallelSlots > 1 || m.MoECPU || m.MoECPULayers != 0 || m.MoECacheMiB != 0 || m.MoECacheCPUShare != 0 ||
+		(m.SpeculativeMode != "" && m.SpeculativeMode != "off") || m.DraftModelPath != "" ||
+		m.BatchSize != 0 || m.UBatchSize != 0 || m.ThreadsBatch != 0 || m.CacheReuseTokens != 0 ||
+		m.PromptCacheMiB != 0 || m.SpeculativeTokens != 0 || m.NUMA != "" ||
+		(m.KVCacheType != "" && m.KVCacheType != "f16") || (m.FlashAttention != "" && m.FlashAttention != "auto") ||
+		(m.LoadMode != "" && m.LoadMode != "auto") || (m.LazyMode != "" && m.LazyMode != "auto") || meta.PoolingType > 0 {
+		return backendLaunchSpec{}, errors.New("optional whole-model runtime requires a text GGUF, one slot, and default native tuning without tensor RPC")
+	}
+	// The reviewed builds are CPU candidates. Never count unverified VRAM
+	// or silently ignore an explicit GPU request.
+	if gpu != "auto" && gpu != "0" {
+		return backendLaunchSpec{}, errors.New("managed optional runtime currently supports CPU-only loading")
+	}
+	if m.Backend == BackendOllama {
+		if os.Getenv("NODEXLM_EXPERIMENTAL_OLLAMA") != "1" {
+			return backendLaunchSpec{}, errors.New("managed Ollama requires NODEXLM_EXPERIMENTAL_OLLAMA=1; its loopback server does not authenticate local callers")
+		}
+		if strings.Contains(strings.ToLower(filepath.Base(m.ModelPath)), "-00001-of-") {
+			return backendLaunchSpec{}, errors.New("managed Ollama import requires a single GGUF file")
+		}
+		if m.Binary != "" {
+			return backendLaunchSpec{}, errors.New("managed Ollama requires the pinned automatic runtime")
+		}
+		return backendLaunchSpec{Args: []string{"serve"}, ReadyPath: "/api/version", Timeout: 30 * time.Minute,
+			Env: []string{"OLLAMA_HOST=127.0.0.1:" + strconv.Itoa(port), "OLLAMA_NO_CLOUD=1",
+				"OLLAMA_NUM_PARALLEL=1", "OLLAMA_MAX_LOADED_MODELS=1", "OLLAMA_CONTEXT_LENGTH=" + strconv.Itoa(nctx),
+				"CUDA_VISIBLE_DEVICES=-1", "HIP_VISIBLE_DEVICES=-1", "ROCR_VISIBLE_DEVICES=-1"}}, nil
+	}
+	key, err := config.RandomSecret()
+	if err != nil {
+		return backendLaunchSpec{}, err
+	}
+	spec := backendLaunchSpec{Binary: m.Binary, APIKey: key, Timeout: 5 * time.Minute}
+	switch m.Backend {
+	case BackendLlamafile:
+		spec.Args = []string{"--server", "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,
+			"--alias", m.Alias, "--ctx-size", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads),
+			"--gpu-layers", "0", "--no-webui", "--no-agent", "--no-webui-mcp-proxy"}
+		spec.Env = []string{"LLAMA_API_KEY=" + key}
+		spec.ReadyPath = "/health"
+	case BackendIK:
+		spec.Args = []string{"--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,
+			"--ctx-size", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads), "--n-gpu-layers", "0", "--alias", m.Alias}
+		// This fork accepts --api-key-file, not the stock environment key.
+		spec.ReadyPath = "/health"
+	case BackendKoboldCPP:
+		spec.Args = []string{"--host", "127.0.0.1", "--port", strconv.Itoa(port), "--model", m.ModelPath,
+			"--contextsize", strconv.Itoa(nctx), "--threads", strconv.Itoa(threads), "--usecpu", "--gpulayers", "0",
+			"--skiplauncher", "--quiet"}
+		spec.Env = []string{"KCPP_PASSWORD=" + key}
+		spec.ReadyPath = "/v1/models"
+	}
+	return spec, nil
 }

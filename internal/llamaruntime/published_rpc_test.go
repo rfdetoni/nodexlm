@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"testing"
 )
@@ -80,6 +81,15 @@ func TestPublishedRPCVerifiedInstall(t *testing.T) {
 	}
 	if srv == "" || rpc == "" {
 		t.Fatalf("missing binaries: %q %q", srv, rpc)
+	}
+	if _, _, err := installedDistributed(home, "cpu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srv, []byte("tampered"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := installedDistributed(home, "cpu"); err == nil {
+		t.Fatal("tampered published cache accepted")
 	}
 }
 

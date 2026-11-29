@@ -8,12 +8,26 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 )
 
 const compressedNativeMarker = 4
 const maxRPCFrame = 64 << 10
 const minCompressionFrame = 16 << 10
+
+// Explicit 0 disables compression. Stock remains opt-in; Trellis uses the
+// same negotiated frame format automatically. Unsupported peers stay raw.
+func rpcCompressionEnabled(trellis bool) bool {
+	switch os.Getenv("NODEXLM_RPC_COMPRESSION") {
+	case "1":
+		return true
+	case "", "auto":
+		return trellis
+	default:
+		return false
+	}
+}
 
 type capabilityConn struct {
 	net.Conn
@@ -60,6 +74,11 @@ type framedConn struct {
 
 	compressed bytes.Buffer
 	deflater   *flate.Writer
+
+	// After two consecutive incompressible large frames, sample only
+	// every eighth frame until a worthwhile compression ratio returns.
+	compressionMisses int
+	rawFramesLeft     int
 }
 
 func (c *framedConn) Read(p []byte) (int, error) {
@@ -132,7 +151,9 @@ func (c *framedConn) Write(p []byte) (int, error) {
 		wire := data
 		// Tiny control messages are sent immediately. Compression is never
 		// required to succeed; retain it only if it saves at least 12.5%.
-		if size >= minCompressionFrame {
+		if size >= minCompressionFrame && c.rawFramesLeft > 0 {
+			c.rawFramesLeft--
+		} else if size >= minCompressionFrame {
 			c.compressed.Reset()
 			if c.deflater == nil {
 				writer, err := flate.NewWriter(&c.compressed, flate.BestSpeed)
@@ -147,6 +168,13 @@ func (c *framedConn) Write(p []byte) (int, error) {
 			closeErr := c.deflater.Close()
 			if err == nil && closeErr == nil && c.compressed.Len()+8 < size-size/8 {
 				wire = c.compressed.Bytes()
+				c.compressionMisses = 0
+			} else {
+				c.compressionMisses++
+				if c.compressionMisses >= 2 {
+					c.rawFramesLeft = 7
+					c.compressionMisses = 2
+				}
 			}
 		}
 		var header [8]byte
