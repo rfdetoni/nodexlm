@@ -145,12 +145,15 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 		if binary == "" {
 			binary = os.Getenv("NODEXLM_MISTRALRS_BIN")
 		}
-		if binary == "" {
-			binary = "mistralrs"
-		}
-		resolved, err := exec.LookPath(binary)
-		if err != nil {
-			return backendLaunchSpec{}, fmt.Errorf("mistral.rs binary unavailable (%s): %w", binary, err)
+		// Empty means the managed launcher provisions a reviewed artifact
+		// after all backend/model options have passed validation.
+		resolved := ""
+		if binary != "" {
+			var err error
+			resolved, err = exec.LookPath(binary)
+			if err != nil {
+				return backendLaunchSpec{}, fmt.Errorf("mistral.rs binary unavailable (%s): %w", binary, err)
+			}
 		}
 		// See docs.mistralrs.dev/reference/cli/serve; default host is
 		// 0.0.0.0, so the explicit 127.0.0.1 is security critical.

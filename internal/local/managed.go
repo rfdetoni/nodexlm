@@ -269,6 +269,16 @@ func (m *Managed) ensure(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if EffectiveBackend(m.Backend) == BackendMistralRS && launch.Binary == "" {
+		binary, cpuOnly, err := llamaruntime.EnsureMistralRS(ctx, config.DefaultDir(), gpu == "all")
+		if err != nil {
+			return fmt.Errorf("mistral.rs automatic installation failed: %w", err)
+		}
+		launch.Binary = binary
+		if cpuOnly && gpu == "auto" {
+			launch.Args = append(launch.Args, "--cpu")
+		}
+	}
 	cmd := exec.Command(launch.Binary, launch.Args...)
 	// Bundled llama.cpp binaries load libggml.so from their own directory.
 	// Without this, startup may fail even when the --help RPC probe passed.

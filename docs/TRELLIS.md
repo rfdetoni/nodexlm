@@ -131,3 +131,17 @@ under OEM power or process restrictions. Cross-compilation and APK packaging
 do not establish kernel correctness, wire interoperability, Android process
 lifecycle, thermal behavior or mixed-device inference. Real-device acceptance
 remains required before enabling this candidate by default.
+
+## Managed alternative runtime: mistral.rs
+
+The experimental mistral.rs adapter now provisions a pinned upstream v0.9.5
+binary when no explicit binary was configured. Reviewed artifacts cover Linux
+amd64/arm64 (CPU), Windows amd64 (CPU), and macOS arm64 (Metal). Downloads are
+bounded and SHA-256 checked, extracted through the existing safe archive
+extractors, version-probed, sealed and atomically installed. CPU-only artifacts
+do not satisfy explicit GPU-only requests. Explicit binary configuration remains
+available for other hardware. The experimental opt-in remains mandatory because
+the upstream HTTP endpoint does not provide the same authentication contract as
+the stock runtime. The adapter is loopback-only and does not participate in
+GGML tensor RPC. Other external adapters still require separately configured
+endpoints. Actual inference using the new artifacts requires platform testing.

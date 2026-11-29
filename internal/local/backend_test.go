@@ -138,3 +138,16 @@ func TestSmolmaxManagedMappedWeights(t *testing.T) {
 		t.Fatal("accepted unvalidated parallel paging")
 	}
 }
+
+func TestMistralRSDefaultRequestsPinnedProvisioning(t *testing.T) {
+	t.Setenv("NODEXLM_EXPERIMENTAL_MISTRALRS", "1")
+	t.Setenv("NODEXLM_MISTRALRS_BIN", "")
+	m := &Managed{Backend: BackendMistralRS, ModelPath: "/tmp/model.gguf"}
+	spec, err := m.backendLaunch(12345, 1024, 1, "auto", GGUFInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Binary != "" {
+		t.Fatalf("expected managed provisioning, got %q", spec.Binary)
+	}
+}

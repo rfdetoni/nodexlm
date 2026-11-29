@@ -17,19 +17,19 @@ import (
 // Registered engines use the same OpenAI transport, not a shared tensor ABI.
 // A listed engine is an adapter candidate, not proof of installed binaries.
 type RuntimeDescriptor struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Mode     string `json:"mode"`
-	Protocol string `json:"protocol"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Mode         string `json:"mode"`
+	Protocol     string `json:"protocol"`
 	Provisioning string `json:"provisioning"`
-	TensorRPC bool `json:"tensor_rpc"`
+	TensorRPC    bool   `json:"tensor_rpc"`
 }
 
 func RuntimeRegistry() []RuntimeDescriptor {
 	return []RuntimeDescriptor{
 		{"llama.cpp", "llama.cpp", "managed / tensor-rpc", "gguf", "pinned-managed", true},
 		{"trellis", "Strix / Agention Trellis", "managed Host / experimental matched tensor-rpc", "gguf", "pinned-managed-experimental", true},
-		{"mistralrs", "mistral.rs", "managed host / whole-model worker", "openai", "operator-installed-experimental", false},
+		{"mistralrs", "mistral.rs", "managed host / whole-model worker", "openai", "pinned-managed-experimental", false},
 		{"ollama", "Ollama", "whole-model worker", "openai", "operator-endpoint", false},
 		{"vllm", "vLLM", "whole-model worker", "openai", "operator-endpoint", false},
 		{"sglang", "SGLang", "whole-model worker", "openai", "operator-endpoint", false},
