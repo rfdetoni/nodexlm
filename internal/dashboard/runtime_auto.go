@@ -12,6 +12,9 @@ import (
 func trellisHostSettings(s Settings) Settings {
 	s.Distributed = false
 	s.PrimaryNode = ""
+	if s.HostGPU == "" || s.HostGPU == "auto" || s.GPULayers == "0" {
+		s.HostGPU = "cpu"
+	}
 	s.RPCNativeScheduler = false
 	s.ParallelSlots = 1
 	s.SpeculativeMode = "off"

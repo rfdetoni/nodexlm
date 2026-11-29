@@ -139,6 +139,17 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 		return TuneReport{}, errors.New("autotuning requires one llama.cpp slot")
 	}
 	s.Model = model
+	path, err := modelPath(m.modelDir, model)
+	if err != nil {
+		return TuneReport{}, err
+	}
+	meta, err := m.inspectInferenceGGUF(path, s)
+	if err != nil {
+		return TuneReport{}, err
+	}
+	if meta.Trellis {
+		return TuneReport{}, errors.New("Trellis autotuning is not yet validated; use controlled Host/cluster benchmarks")
+	}
 	fingerprint := m.benchmarkSignature(s, model)
 	if fingerprint == "" {
 		return TuneReport{}, errors.New("invalid model for autotuning")

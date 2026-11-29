@@ -606,6 +606,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	if err != nil {
 		return err
 	}
+	requestedHostGPU, requestedGPULayers := s.HostGPU, s.GPULayers
 	if meta.Trellis {
 		distributed := s.Distributed
 		s = trellisHostSettings(s)
@@ -656,7 +657,11 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			return err
 		}
 		name, _ := os.Hostname()
-		hostCapacity, budgetErr := m.hostBudget(s, hardware.Collect(name, nil))
+		profile := hardware.Collect(name, nil)
+		if meta.Trellis {
+			profile = trellisHostProfile(profile, s)
+		}
+		hostCapacity, budgetErr := m.hostBudget(s, profile)
 		if budgetErr != nil {
 			return budgetErr
 		}
@@ -686,7 +691,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			"available_guests", len(guests), "host_layers", localLayers, "total_layers", model.BlockCount,
 			"strategy", effectivePlacementStrategy(s.PlacementStrategy), "using_rpc", len(selection.Guests) > 0,
 			"rpc_devices", devicePlacement.DeviceArg(), "device_modes", devicePlacement.Modes,
-			"parallel_rpc_upload", len(selection.Guests) > 1 && llamaruntime.BundledParallelRPCUploadsSupported())
+			"parallel_rpc_upload", !meta.Trellis && len(selection.Guests) > 1 && llamaruntime.BundledParallelRPCUploadsSupported())
 		m.mu.Lock()
 		m.loadRPCNodes = selectedIDs
 		m.mu.Unlock()
@@ -712,7 +717,11 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			return sizeErr
 		}
 		name, _ := os.Hostname()
-		hostCapacity, budgetErr := m.hostBudget(s, hardware.Collect(name, nil))
+		profile := hardware.Collect(name, nil)
+		if meta.Trellis {
+			profile = trellisHostProfile(profile, s)
+		}
+		hostCapacity, budgetErr := m.hostBudget(s, profile)
 		if budgetErr != nil {
 			return budgetErr
 		}
@@ -728,13 +737,14 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 		}
 	}
 	m.setPhase("resolving_runtime")
-	var resolved string
+	var resolved, trellisHostDevice string
 	// Speed preference may legitimately choose Host-only while the user
 	// keeps distributed capability enabled in settings.
 	usingRPC := s.Distributed && len(rpcEndpoints) > 0
 	if meta.Trellis {
 		if usingRPC {
-			resolved, _, err = llamaruntime.EnsureTrellisRPC(ctx, m.dir)
+			resolved, s.HostGPU, trellisHostDevice, err = resolveTrellisHostRPC(ctx, m.dir, requestedHostGPU,
+				requestedGPULayers, s, meta, localLayers, devicePlacement)
 		} else {
 			m.resetTrellisRPC()
 			resolved, err = llamaruntime.EnsureTrellis(ctx, m.dir, s.HostGPU)
@@ -758,14 +768,17 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	if s.HostGPU == "cuda" && s.GPULayers != "0" && discoverHostGPU(ctx, resolved, "cuda") == "" {
+	if s.HostGPU == "cuda" && s.GPULayers != "0" && trellisHostDevice == "" && discoverHostGPU(ctx, resolved, "cuda") == "" {
 		return errors.New("explicit CUDA requires exactly one initialized native CUDA device; use CUDA_VISIBLE_DEVICES to select it")
 	}
 	if usingRPC && !llamaruntime.SupportsRPC(ctx, resolved) {
 		return errors.New("llama-server was built without GGML_RPC; use the bundled RPC runtime")
 	}
 	if usingRPC && len(devicePlacement.Devices) > 0 && localLayers > 0 && s.GPULayers != "0" {
-		device := discoverHostGPU(ctx, resolved, s.HostGPU)
+		device := trellisHostDevice
+		if !meta.Trellis {
+			device = discoverHostGPU(ctx, resolved, s.HostGPU)
+		}
 		devicePlacement, localLayers = withHostGPU(devicePlacement, localLayers, modelBlocks, s.HostGPU, device, s.GPULayers)
 	}
 	draftPath, err := m.resolveDraftModel(s)
@@ -859,8 +872,8 @@ func (m *Manager) Unload() {
 	m.mu.Unlock()
 	if engine != nil {
 		engine.Close()
+		m.resetTrellisRPC()
 	}
-	m.resetTrellisRPC()
 	m.mu.Lock()
 	m.unloading = false
 	m.mu.Unlock()

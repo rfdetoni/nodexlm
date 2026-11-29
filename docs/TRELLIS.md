@@ -71,7 +71,7 @@ The pinned fork's qwen4exp model uses Host-side row gathering (qwen4exp_ple_gath
 
 ### Experimental heterogeneous GPU Guests
 
-The released Host may opt into GPU candidates by setting both NODEXLM_EXPERIMENTAL_TRELLIS_RPC=1 and NODEXLM_EXPERIMENTAL_TRELLIS_GPU=1. The GPU authorization is part of the signed runtime policy, not a Guest-supplied setting. Desktop Guests select their native CUDA, Vulkan or Metal backend based on existing hardware discovery, provision the pinned fork in a backend-specific cache, and run the six-format graph smoke test against each proposed native device before advertising it. Compilation failure, missing usable GPU devices, numerical disagreement, or test timeout falls back to the Trellis CPU worker. The Host validates native wire ABI, device count, GPU budget and quantized transfers before loading. The Host's own distributed runtime remains CPU; physical GPU performance and full-model correctness are not yet certified. Android/iOS continue to use the stock runtime.
+The released Host may opt into GPU candidates by setting both NODEXLM_EXPERIMENTAL_TRELLIS_RPC=1 and NODEXLM_EXPERIMENTAL_TRELLIS_GPU=1. The GPU authorization is part of the signed runtime policy, not a Guest-supplied setting. Desktop Guests select their native CUDA, Vulkan or Metal backend based on existing hardware discovery, provision the pinned fork in a backend-specific cache, and run the six-format graph smoke test against each proposed native device before advertising it. Compilation failure, missing usable GPU devices, numerical disagreement, or test timeout falls back to the Trellis CPU worker. The Host validates native wire ABI, device count, GPU budget and quantized transfers before loading. The Host can also attempt a separately sealed GPU RPC build under the same experimental GPU flag. The CPU placement must already fit, a single dedicated GPU must have measured free memory for the exact local partition plus overhead, and the candidate must pass the six-format native graph test before use. Otherwise the matching CPU runtime is retained. Physical GPU performance and full-model correctness are not yet certified. Android/iOS continue to use the stock runtime.
 
 ## Optional verified PLE content cache
 
@@ -82,3 +82,42 @@ Its verified file identity is reused across the staging rename; no additional
 existing cache authorization and digest verification still apply to consumers.
 Tensor-RPC does not automatically transfer the PLE table. Automatic dependency
 acquisition by a whole-model remote worker remains a separate requirement.
+
+## Controlled Trellis benchmarks and planning
+
+Unload resident models before measuring. Controlled Trellis Host/cluster
+benchmarks use the pinned CPU Host backend in both modes, even when a GPU is
+configured for production inference; compatible GPU Guests may participate.
+The cluster benchmark provisions Trellis once, uses the Trellis wire probe,
+keeps placement fixed across rounds, and restores the stock policy after
+cleanup or failure. Capacity strategy is used for the cluster measurement.
+Custom Trellis binaries and generic stock autotuning are not admitted to this
+controlled comparison. Runtime identity is shared across the two sealed builds;
+actual topology remains separate. Old benchmark fingerprints are invalidated.
+
+The plan previews currently ready Trellis workers without switching their
+runtime. CPU-only planning excludes VRAM; the experimental Host GPU path never
+credits unverified GPU memory as additional capacity. It requires exact block
+sizes and known KV metadata, so unsupported/missing telemetry retains CPU.
+Android ARM64/ARMv7 native Trellis is not enabled by these changes.
+
+## Android CPU candidate build (not APK support)
+
+The pinned fork originally serialized native size_t directly as the RPC
+response length. This is incorrect on ARMv7, where size_t is 32-bit and the
+wire expects 64-bit lengths. The isolated mobile build applies a reviewed patch
+for fixed-width frames and rejects several unrepresentable allocation sizes.
+It intentionally leaves the stock JNI runtime untouched.
+
+On Linux with Android NDK 27.2.12479018, CMake and Git installed:
+
+    export ANDROID_NDK_HOME=/path/to/ndk/27.2.12479018
+    bash scripts/build-android-trellis-candidate.sh /tmp/trellis-android-cpu
+
+The separate Trellis workflow compiles ARM64 and ARMv7 workers and six-format
+graph test binaries, verifies ELF architecture, and retains a checksum-bearing
+archive for lab tests. No Android candidate is advertised or admitted through
+the signed runtime policy yet. Cross-compilation alone does not establish
+kernel correctness, wire interoperability, Android process lifecycle, thermal
+behavior, or mixed-device inference. Physical tests, APK packaging and safe
+runtime switching remain required.

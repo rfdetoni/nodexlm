@@ -1,0 +1,85 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -326,7 +326,9 @@
+ }
+ 
+ static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
+-    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
++    // RPC frame lengths are always eight bytes, including ARMv7.
++    const uint64_t wire_size = static_cast<uint64_t>(msg_size);
++    if (!sock->send_data(&wire_size, sizeof(wire_size))) {
+         return false;
+     }
+     if (!sock->send_data(msg, msg_size)) {
+@@ -352,7 +354,10 @@
+         return false;
+     }
+     try {
+-        input.resize(size);
++        if (size > SIZE_MAX || size > input.max_size()) {
++            return false;
++        }
++        input.resize(static_cast<size_t>(size));
+     } catch (const std::length_error &) {
+         LOG_ERROR("Failed to allocate input buffer of size %" PRIu64 "\n", size);
+         return false;
+@@ -385,7 +390,10 @@
+     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+         return false;
+     }
+-    const size_t request_size = input_size + payload_size;
++    if (static_cast<uint64_t>(input_size) > UINT64_MAX - static_cast<uint64_t>(payload_size)) {
++        return false;
++    }
++    const uint64_t request_size = static_cast<uint64_t>(input_size) + static_cast<uint64_t>(payload_size);
+     if (!sock->send_data(&request_size, sizeof(request_size))) {
+         return false;
+     }
+@@ -1562,7 +1570,10 @@
+         return false;
+     }
+     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends[dev_id]);
+-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, request.size);
++    if (request.size > SIZE_MAX) {
++        return false;
++    }
++    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, static_cast<size_t>(request.size));
+     response.remote_ptr = 0;
+     response.remote_size = 0;
+     if (buffer != nullptr) {
+@@ -1760,7 +1771,8 @@
+     uint64_t offset;
+     uint8_t  header[sizeof(rpc_tensor) + sizeof(cache_flag) + sizeof(offset)];
+     const size_t header_size = sizeof(header);
+-    if (input_size < header_size || !sock->recv_data(header, header_size)) {
++    if (input_size < header_size || input_size - header_size > SIZE_MAX ||
++        !sock->recv_data(header, header_size)) {
+         return false;
+     }
+     const rpc_tensor * in_tensor = (const rpc_tensor *)header;
+@@ -2030,7 +2042,10 @@
+         }
+     }
+ 
+-    response.resize(request.size, 0);
++    if (request.size > SIZE_MAX || request.size > response.max_size()) {
++        return false;
++    }
++    response.resize(static_cast<size_t>(request.size), 0);
+     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+     return true;
+ }
+@@ -2079,7 +2094,11 @@
+         }
+     }
+ 
+-    response.resize(request.size * request.n_copies, 0);
++    if (request.size * request.n_copies > SIZE_MAX ||
++        request.size * request.n_copies > response.max_size()) {
++        return false;
++    }
++    response.resize(static_cast<size_t>(request.size * request.n_copies), 0);
+     ggml_backend_tensor_get_2d(tensor, response.data(), request.offset, request.size, request.n_copies, request.stride, request.size);
+     return true;
+ }
