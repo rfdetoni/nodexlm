@@ -101,3 +101,59 @@ func TestFramedRPCRejectsOversizedAndInvalidDeflate(t *testing.T) {
 		}
 	}
 }
+
+func TestTrellisCompressionDefaultAndExplicitOverride(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		stock   bool
+		trellis bool
+	}{
+		{"", false, true},
+		{"auto", false, true},
+		{"0", false, false},
+		{"1", true, true},
+	} {
+		t.Setenv("NODEXLM_RPC_COMPRESSION", tc.value)
+		if rpcCompressionEnabled(false) != tc.stock || rpcCompressionEnabled(true) != tc.trellis {
+			t.Fatalf("incorrect compression default for %q", tc.value)
+		}
+	}
+}
+
+func TestCompressionSamplesAfterIncompressibleFrames(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	_ = a.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = b.SetDeadline(time.Now().Add(5 * time.Second))
+	stats := &relay{}
+	sender := &framedConn{Conn: a, stats: stats}
+	receiver := &framedConn{Conn: b}
+	random := make([]byte, maxRPCFrame)
+	rng := rand.New(rand.NewPCG(5, 7))
+	for i := range random {
+		random[i] = byte(rng.Uint32())
+	}
+	input := append(append([]byte(nil), random...), random...)
+	// Seven skipped frames followed by a compressible sample.
+	input = append(input, bytes.Repeat([]byte{9}, 8*maxRPCFrame)...)
+	done := make(chan error, 1)
+	go func() {
+		_, err := sender.Write(input)
+		done <- err
+	}()
+	output := make([]byte, len(input))
+	if _, err := io.ReadFull(receiver, output); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(input, output) || sender.rawFramesLeft != 0 || sender.compressionMisses != 0 {
+		t.Fatal("adaptive framing did not recover without changing data")
+	}
+	wire := stats.framedWireToGuest.Load()
+	if wire < 9*maxRPCFrame || wire >= uint64(len(input)) {
+		t.Fatalf("expected nine raw frames and one compressed sample, got %d bytes", wire)
+	}
+}

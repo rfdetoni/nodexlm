@@ -8,6 +8,10 @@ on:
       - 'scripts/build-android-trellis-candidate.sh'
       - 'internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch'
       - 'internal/llamaruntime/patches/trellis-android-unix.patch'
+      - 'internal/llamaruntime/patches/trellis-parallel-rpc-loader.patch'
+      - 'internal/rpcmesh/compression*.go'
+      - 'internal/rpcmesh/hub.go'
+      - 'internal/rpcmesh/guest.go'
       - 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp'
       - 'internal/rpcmesh/probe.go'
       - 'internal/rpcmesh/trellis_candidate_test.go'
@@ -47,7 +51,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: trellis-cpu-v1-${{ runner.os }}-${{ hashFiles('scripts/install-trellis-runtime.sh', 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp') }}
+          key: trellis-cpu-v1-${{ runner.os }}-${{ hashFiles('scripts/install-trellis-runtime.sh', 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp', 'internal/llamaruntime/patches/trellis-parallel-rpc-loader.patch') }}
       - name: Validate installer syntax before native compilation
         run: bash -n scripts/install-trellis-runtime.sh
       - name: Compile and validate isolated Trellis CPU RPC candidate
@@ -66,6 +70,17 @@ jobs:
         run: |
           export NODEXLM_TRELLIS_TEST_WORKER="$RUNNER_TEMP/trellis/runtimes/trellis/dc5521842f7991ceae73139f9d242d8f877e12d4/cpu-rpc-candidate/bin/ggml-rpc-server"
           go test ./internal/rpcmesh -run '^TestTrellisNativeCandidate$' -count=1 -v
+          export NODEXLM_TRELLIS_TEST_MODEL="$RUNNER_TEMP/trellis-tiny.gguf"
+          python3 - <<'PY'
+          import hashlib, os, urllib.request
+          url = "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf"
+          with urllib.request.urlopen(url, timeout=60) as response:
+              data = response.read(64 * 1024 * 1024 + 1)
+          assert len(data) <= 64 * 1024 * 1024
+          assert hashlib.sha256(data).hexdigest() == "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d"
+          with open(os.environ["NODEXLM_TRELLIS_TEST_MODEL"], "wb") as model:
+              model.write(data)
+          PY
           go test ./internal/coordinator -run '^TestTrellisNativeAuthenticatedCluster$' -count=1 -v
 
   android-cpu:

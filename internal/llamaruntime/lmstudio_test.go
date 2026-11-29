@@ -17,7 +17,7 @@ func TestLLMsterArtifactAndChecksum(t *testing.T) {
 	if _, _, ok := llmsterArtifact("android", "arm64"); ok {
 		t.Fatal("desktop bootstrap admitted on Android")
 	}
-	if _, err := parseLLMsterChecksum([]byte(strings.Repeat("a", 128)+"\n")); err != nil {
+	if _, err := parseLLMsterChecksum([]byte(strings.Repeat("a", 128) + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	for _, raw := range []string{"", "bad", strings.Repeat("z", 128)} {

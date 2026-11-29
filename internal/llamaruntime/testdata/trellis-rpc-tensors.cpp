@@ -33,13 +33,13 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < types.size(); ++i) {
             const int64_t block = ggml_blck_size(types[i]);
             GGML_ASSERT(block == 128);
-            tensors[i] = ggml_new_tensor_1d(ctx, types[i], block * 16);
+            tensors[i] = ggml_new_tensor_1d(ctx, types[i], block * 1024);
         }
         ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
         GGML_ASSERT(buffer != nullptr);
         for (size_t i = 0; i < types.size(); ++i) {
             const size_t n = ggml_nbytes(tensors[i]);
-            GGML_ASSERT(n > 0 && n <= 65536);
+            GGML_ASSERT(n > 0 && n <= 256 * 1024);
             std::vector<uint8_t> sent(n), got(n);
             for (size_t j = 0; j < n; ++j) {
                 sent[j] = static_cast<uint8_t>(j * 31 + i * 17 + endpoint);

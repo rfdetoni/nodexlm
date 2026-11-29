@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ func TestTrellisNativeAuthenticatedCluster(t *testing.T) {
 	if !filepath.IsAbs(worker) {
 		t.Fatal("candidate executable path must be absolute")
 	}
+	t.Setenv("NODEXLM_RPC_COMPRESSION", "auto")
 	t.Setenv("NODEXLM_EXPERIMENTAL_TRELLIS_ANDROID", "1")
 	t.Setenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU", "1")
 	s, err := New(adminSecret, joinSecret)
@@ -154,6 +156,17 @@ func TestTrellisNativeAuthenticatedCluster(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("native Trellis graph via authenticated mesh: %v", err)
 	}
+	for _, g := range guests {
+		stats := s.RPCStats()[g.cred.NodeID]
+		if stats.FramedNativeToGuest == 0 || stats.FramedNativeFromGuest == 0 ||
+			stats.FramedWireToGuest >= stats.FramedNativeToGuest {
+			t.Fatalf("Trellis negotiated compression not demonstrated: %+v", stats)
+		}
+	}
+	if model := os.Getenv("NODEXLM_TRELLIS_TEST_MODEL"); model != "" {
+		server := filepath.Join(filepath.Dir(worker), "llama-server")
+		testTrellisParallelModel(t, ctx, server, model, endpoints)
+	}
 	s.SetTrellisRPC(false)
 	if len(s.RPCNodes()) != 0 {
 		t.Fatal("Trellis relays survived stock policy restoration")
@@ -201,5 +214,73 @@ func startTrellisTestWorker(t *testing.T, ctx context.Context, worker string) st
 			t.Fatal("native worker did not open its loopback port")
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+func testTrellisParallelModel(t *testing.T, ctx context.Context, server, model string, endpoints []string) {
+	t.Helper()
+	// A real model load exercises the patched loader rather than only the
+	// native tensor transport. Both mmap and buffered paths must complete.
+	for _, mode := range []string{"mmap", "none"} {
+		t.Run(mode, func(t *testing.T) {
+			runCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+			defer cancel()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			address := ln.Addr().String()
+			_, port, err := net.SplitHostPort(address)
+			_ = ln.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			cmd := exec.CommandContext(runCtx, server, "--host", "127.0.0.1", "--port", port,
+				"--model", model, "--rpc", strings.Join(endpoints, ","), "--gpu-layers", "all",
+				"--split-mode", "layer", "--tensor-split", "1,1", "--load-mode", mode,
+				"--ctx-size", "256", "--threads", "2", "--parallel", "1", "--no-webui")
+			t.Setenv("NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD", "1")
+			cmd.Env = llamaruntime.NativeEnvironment(server)
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{Timeout: 2 * time.Second}
+			defer client.CloseIdleConnections()
+			loaded := false
+			for !loaded && runCtx.Err() == nil {
+				response, err := client.Get("http://" + address + "/health")
+				if err == nil {
+					loaded = response.StatusCode == http.StatusOK
+					response.Body.Close()
+				}
+				if !loaded {
+					select {
+					case <-runCtx.Done():
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+			}
+			var generated bool
+			if loaded {
+				response, err := client.Post("http://"+address+"/completion", "application/json",
+					strings.NewReader(`{"prompt":"Once upon a time","n_predict":4,"temperature":0,"seed":1}`))
+				if err == nil {
+					var result struct {
+						Content string `json:"content"`
+					}
+					generated = response.StatusCode == http.StatusOK &&
+						json.NewDecoder(response.Body).Decode(&result) == nil && result.Content != ""
+					response.Body.Close()
+				}
+			}
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			log := output.String()
+			if !loaded || !generated || !strings.Contains(log, "Trellis parallel RPC workers=2 peak_concurrent_tensor_calls=2") {
+				t.Fatalf("parallel Trellis load/inference not proven (mode=%s loaded=%v generated=%v):\n%s", mode, loaded, generated, log)
+			}
+		})
 	}
 }

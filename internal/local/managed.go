@@ -338,6 +338,13 @@ func (m *Managed) ensure(ctx context.Context) error {
 			os.Getenv("NODEXLM_PARALLEL_RPC_UPLOAD") == "" {
 			cmd.Env = append(cmd.Env, "NODEXLM_PARALLEL_RPC_UPLOAD=1")
 		}
+		// Trellis uses one native queue per distinct endpoint; the sealed
+		// patch marker prevents enabling uploads on an old/custom build.
+		if m.TrellisRuntime && len(m.RPCServers) > 1 &&
+			llamaruntime.TrellisParallelRPCUploadsSupported(launch.Binary) &&
+			os.Getenv("NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD") == "" {
+			cmd.Env = append(cmd.Env, "NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD=1")
+		}
 		// Coalesce only response-free small commands without a collection delay.
 		if !m.TrellisRuntime && len(m.RPCServers) > 0 && llamaruntime.BundledParallelRPCUploadsSupported() && os.Getenv("NODEXLM_RPC_BATCH_COMMANDS") == "" {
 			cmd.Env = append(cmd.Env, "NODEXLM_RPC_BATCH_COMMANDS=1")

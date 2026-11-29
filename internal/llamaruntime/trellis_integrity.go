@@ -30,6 +30,11 @@ func trellisInstallDigests(root string) (map[string]string, error) {
 		return nil, err
 	}
 	names := []string{"source-commit.txt", "LICENSE"}
+	if _, err := os.Lstat(filepath.Join(root, "loader-patch.sha256")); err == nil {
+		names = append(names, "loader-patch.sha256")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	for _, entry := range entries {
 		if entry.IsDir() || strings.ContainsAny(entry.Name(), "\\\r\n") {
 			return nil, errors.New("unexpected Trellis runtime entry")

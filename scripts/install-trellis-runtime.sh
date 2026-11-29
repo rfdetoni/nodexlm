@@ -28,6 +28,9 @@ git -C "$work/src" fetch --depth=1 origin "$revision"
 git -C "$work/src" checkout -q --detach FETCH_HEAD
 test "$(git -C "$work/src" rev-parse HEAD)" = "$revision"
 if [[ "$mode" == rpc-candidate ]]; then
+  loader_patch="$script_dir/../internal/llamaruntime/patches/trellis-parallel-rpc-loader.patch"
+  git -C "$work/src" apply --check "$loader_patch"
+  git -C "$work/src" apply "$loader_patch"
   cp "$script_dir/../internal/llamaruntime/testdata/trellis-rpc-tensors.cpp" "$work/src/tools/rpc/nodexlm-trellis-rpc-tensors.cpp"
   cat >> "$work/src/tools/rpc/CMakeLists.txt" <<'CMAKE'
 
@@ -78,11 +81,17 @@ cp "$work/src/LICENSE" "$work/install/"
 printf '%s\n' "$revision" > "$work/install/source-commit.txt"
 (
   cd "$work/install"
+  manifest_files=(source-commit.txt LICENSE bin/*)
   if command -v sha256sum >/dev/null; then
-    sha256sum source-commit.txt LICENSE bin/* > runtime-integrity.sha256
+    hash_cmd=(sha256sum)
   else
-    shasum -a 256 source-commit.txt LICENSE bin/* > runtime-integrity.sha256
+    hash_cmd=(shasum -a 256)
   fi
+  if [[ "$mode" == rpc-candidate ]]; then
+    "${hash_cmd[@]}" "$loader_patch" | awk '{print $1}' > loader-patch.sha256
+    manifest_files+=(loader-patch.sha256)
+  fi
+  "${hash_cmd[@]}" "${manifest_files[@]}" > runtime-integrity.sha256
 )
 if [[ -e "$dest" ]]; then
   echo "Runtime already exists at $dest; remove it explicitly before rebuilding." >&2

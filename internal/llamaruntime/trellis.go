@@ -1,7 +1,10 @@
 package llamaruntime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +19,22 @@ import (
 const TrellisSourceCommit = "dc5521842f7991ceae73139f9d242d8f877e12d4"
 
 var trellisInstallGate = make(chan struct{}, 1)
+
+//go:embed patches/trellis-parallel-rpc-loader.patch
+var trellisParallelRPCPatch []byte
+
+func trellisLoaderPatchDigest() string {
+	return fmt.Sprintf("%x", sha256.Sum256(trellisParallelRPCPatch))
+}
+
+// The wire ABI is unchanged; a separate cache marker guarantees that only
+// a locally verified Host build with the loader patch enables the feature.
+func TrellisParallelRPCUploadsSupported(binary string) bool {
+	root := filepath.Dir(filepath.Dir(binary))
+	marker, err := os.ReadFile(filepath.Join(root, "loader-patch.sha256"))
+	return err == nil && strings.TrimSpace(string(marker)) == trellisLoaderPatchDigest() &&
+		verifyTrellisInstall(root) == nil
+}
 
 func ResolveTrellis(home, backend string) (string, error) {
 	return resolveTrellis(home, backend, false)
@@ -42,6 +61,9 @@ func resolveTrellis(home, backend string, rpc bool) (string, error) {
 		}
 		if executable(filepath.Dir(path), trellisSelfTestBinary) == "" {
 			return "", errors.New("Trellis RPC candidate missing native graph test")
+		}
+		if !TrellisParallelRPCUploadsSupported(path) {
+			return "", errors.New("Trellis RPC candidate missing current sealed parallel loader patch")
 		}
 	} else if path == "" {
 		path = filepath.Join(home, "runtimes", "trellis", TrellisSourceCommit, backend, "bin", exe("llama-server"))
@@ -181,6 +203,12 @@ func ensureTrellis(ctx context.Context, home, backend string, rpc bool) (string,
 	rpcFlag := "OFF"
 	if rpc {
 		rpcFlag = "ON"
+		patch := exec.CommandContext(ctx, "git", "-C", src, "apply", "-")
+		patch.Stdin = bytes.NewReader(trellisParallelRPCPatch)
+		patch.Stdout, patch.Stderr = log, log
+		if err := patch.Run(); err != nil {
+			return "", fmt.Errorf("apply pinned Trellis parallel loader: %w (build log: %s)", err, log.Name())
+		}
 		if err := addTrellisSelfTest(src); err != nil {
 			return "", err
 		}
@@ -248,6 +276,11 @@ func ensureTrellis(ctx context.Context, home, backend string, rpc bool) (string,
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if rpc {
+		if err := os.WriteFile(filepath.Join(install, "loader-patch.sha256"), []byte(trellisLoaderPatchDigest()+"\n"), 0600); err != nil {
+			return "", err
+		}
 	}
 	if err := sealTrellisInstall(install); err != nil {
 		return "", err

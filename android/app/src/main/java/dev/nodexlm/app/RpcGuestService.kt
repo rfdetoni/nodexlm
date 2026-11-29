@@ -236,11 +236,15 @@ class RpcGuestService : Service() {
                         sleepWhileRunning(15_000)
                     }
                 }
+                // The Trellis Host negotiates deflate-v1 automatically.
+                // Its explicit disable switch still selects the raw marker.
+                val useCompression = runtimeEngine == "trellis" ||
+                    intent.getBooleanExtra(EXTRA_COMPRESSION, false)
                 if (useRust) {
                     check(running.get()) { "Guest stopped" }
                     val error = NativeRustRpc.start(host, port, node, token, cert, rpcSocket,
                         intent.getBooleanExtra(EXTRA_EFFICIENT_CORES, false),
-                        intent.getBooleanExtra(EXTRA_COMPRESSION, false))
+                        useCompression)
                     check(error.isEmpty()) { error }
                     rustStarted = true
                     Log.i(LOG, "Experimental Rust RPC transport selected")
@@ -268,7 +272,7 @@ class RpcGuestService : Service() {
                             var failed = false
                             try {
                                 connectAndRelay(slot, host, port, node, token, sslContext,
-                                    intent.getBooleanExtra(EXTRA_COMPRESSION, false))
+                                    useCompression)
                                 backoff = 1000L
                             } catch (e: SecurityException) {
                                 Log.e(LOG, "RPC Host rejected credentials; stopping Guest", e)

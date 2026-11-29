@@ -195,3 +195,25 @@ speculative modes and native scheduler toggles are excluded. The report
 identifies the measured runtime as trellis-cpu-host and does not recommend
 CPU settings for a requested GPU Host. This is an experimental measurement
 path, not a claim of improved tokens/s on untested physical devices.
+
+### RPC compression and concurrent weight upload
+
+Trellis relays negotiate the existing lossless deflate-v1 framing by default
+with capable peers, using authenticated TLS and the unchanged native ABI
+10.0.3. Set NODEXLM_RPC_COMPRESSION=0 on the Host to disable it. Stock Host
+compression remains opt-in. Frames below 16 KiB are sent raw; the Host Go
+encoder retains compression only when it saves at least 12.5%, and samples
+every eighth large frame after repeated misses. Wire and native byte counters
+remain separate; savings do not imply a faster decode.
+
+The desktop Trellis source build includes the pinned parallel loader patch
+and an integrity-sealed patch digest. On two or more independent RPC endpoints,
+the managed Host enables parallel weight upload automatically. One FIFO worker
+per endpoint shares the native dispatcher across its devices. Mmap weights
+are not copied; buffered reads use at most 1 MiB scratch per worker. External
+PLE, lazy weights, BF16 conversions, direct IO and tensor validation retain
+the upstream path. Workers drain before mappings are unmapped. Set
+NODEXLM_TRELLIS_PARALLEL_RPC_UPLOAD=0 to force sequential loading.
+The Trellis candidate CI tests compressed transport with two authenticated
+workers, six Trellis formats and real tiny GGUF inference after loading
+in mmap and buffered modes. This is not a benchmark on physical mixed devices.
