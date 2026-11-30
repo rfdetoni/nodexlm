@@ -12,8 +12,7 @@ import (
 	"github.com/rfdetoni/nodexlm/internal/pairing"
 )
 
-// Only the admin UI may render an explicitly supplied temporary code.
-// No code is stored or sent to a third-party QR service.
+// The authenticated console issues an invitation tied to the current pairing session.
 func (d *Dashboard) pairingQR(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
@@ -28,14 +27,19 @@ func (d *Dashboard) pairingQR(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, errors.New("pairing endpoint too long"))
 		return
 	}
-	link, err := pairing.Link(input.Host, input.Code)
-	if err != nil {
-		failure(w, 400, err)
-		return
-	}
 	bin, err := exec.LookPath("qrencode")
 	if err != nil {
 		failure(w, 503, errors.New("install qrencode on the Host to enable QR pairing"))
+		return
+	}
+	invite, until, err := d.Cluster.PairingInvitation(input.Code)
+	if err != nil {
+		failure(w, http.StatusConflict, err)
+		return
+	}
+	link, err := pairing.Link(input.Host, invite)
+	if err != nil {
+		failure(w, http.StatusBadRequest, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -47,5 +51,8 @@ func (d *Dashboard) pairingQR(w http.ResponseWriter, r *http.Request) {
 		failure(w, 500, errors.New("could not render pairing QR"))
 		return
 	}
-	reply(w, 200, map[string]string{"png": base64.StdEncoding.EncodeToString(png)})
+	reply(w, 200, map[string]any{
+		"png": base64.StdEncoding.EncodeToString(png), "invite": invite,
+		"expires_in_ms": max(int64(0), time.Until(until).Milliseconds()),
+	})
 }

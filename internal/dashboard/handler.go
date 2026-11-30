@@ -44,6 +44,8 @@ type Dashboard struct {
 	hardwareReport protocol.Device
 
 	benchmarkStreaming atomic.Bool
+	authMu             sync.Mutex
+	authFailures       map[string]authWindow
 }
 
 // The UI uses one short-lived snapshot for duplicate cluster/catalog polls.
@@ -57,6 +59,7 @@ func (d *Dashboard) hostSnapshot() protocol.Device {
 		d.hardwareAt = time.Now()
 	}
 	host := d.hardwareReport
+	host.Runtime = d.Manager.hostRuntime()
 	host.Status = "online"
 	host.LastSeen = time.Now()
 	return host
@@ -67,7 +70,10 @@ func New(manager *Manager, cluster *coordinator.Server, adminToken string) *Dash
 }
 func (d *Dashboard) Handler() http.Handler {
 	mux := http.NewServeMux()
-	openAI := &compat.Handler{Forward: d.Manager.openAI, Decision: d.decide, Target: d.chat, Models: d.Manager.LoadedModels, Observe: d.Manager.recordInference, Timeout: d.Manager.inferenceTimeout, Vision: d.Manager.HasVision}
+	cluster := d.Cluster.Handler()
+	mux.Handle("GET /healthz", cluster)
+	mux.Handle("GET /readyz", cluster)
+	openAI := &compat.Handler{Forward: d.Manager.openAI, Decision: d.decide, Target: d.chat, Models: func() []string { return d.Manager.modelIDs(true) }, ResolveModel: d.Manager.resolveLoadedModel, Observe: d.Manager.recordInference, Vision: d.Manager.HasVision}
 	inferenceAPI := d.inference(openAI.ServeHTTP)
 	mux.HandleFunc("GET /metrics", d.api(func(w http.ResponseWriter, r *http.Request) { d.Cluster.WriteMetrics(w); d.Manager.WriteMetrics(w) }))
 	mux.HandleFunc("POST /api/bench/rpc-device/{id}", d.api(func(w http.ResponseWriter, r *http.Request) {
@@ -379,6 +385,7 @@ func (d *Dashboard) Handler() http.Handler {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Cache-Control", "no-store")
 		if compat.IsPath(r.URL.Path) {
@@ -390,15 +397,12 @@ func (d *Dashboard) Handler() http.Handler {
 			mux.ServeHTTP(w, r)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/models" &&
+			r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/images/generations" {
+			cluster.ServeHTTP(w, r)
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if r.URL.Path == "/v1/images/generations" {
-			mux.ServeHTTP(w, r)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/models" && r.URL.Path != "/v1/chat/completions" {
-			d.Cluster.Handler().ServeHTTP(w, r)
-			return
-		}
 		mux.ServeHTTP(w, r)
 	}))
 }
@@ -412,23 +416,7 @@ func bearerHash(header string) ([32]byte, bool) {
 }
 
 func (d *Dashboard) api(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		digest, ok := bearerHash(auth)
-		if !ok {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		if subtle.ConstantTimeCompare(digest[:], d.admin[:]) != 1 {
-			if compat.IsPath(r.URL.Path) {
-				compat.Error(w, 401, "Invalid API key", "", "invalid_api_key")
-			} else {
-				http.Error(w, "unauthorized", 401)
-			}
-			return
-		}
-		next(w, r)
-	}
+	return d.authorized(next, false)
 }
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
@@ -471,16 +459,67 @@ func (d *Dashboard) SetAPIKey(key string) error {
 	return nil
 }
 func (d *Dashboard) inference(next http.HandlerFunc) http.HandlerFunc {
+	return d.authorized(next, true)
+}
+
+func (d *Dashboard) authorized(next http.HandlerFunc, allowInference bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		hash, ok := bearerHash(r.Header.Get("Authorization"))
-		if !ok || (subtle.ConstantTimeCompare(hash[:], d.admin[:]) != 1 && !(d.apiEnabled && subtle.ConstantTimeCompare(hash[:], d.apiKey[:]) == 1)) {
-			if compat.IsPath(r.URL.Path) {
-				compat.Error(w, 401, "Invalid API key", "", "invalid_api_key")
-			} else {
-				http.Error(w, "unauthorized", 401)
-			}
+		if ok && (subtle.ConstantTimeCompare(hash[:], d.admin[:]) == 1 ||
+			allowInference && d.apiEnabled && subtle.ConstantTimeCompare(hash[:], d.apiKey[:]) == 1) {
+			next(w, r)
 			return
 		}
-		next(w, r)
+
+		status, message, code := http.StatusUnauthorized, "Invalid API key", "invalid_api_key"
+		if retry := d.authRetryAfter(r.RemoteAddr); retry > 0 {
+			w.Header().Set("Retry-After", fmt.Sprint(retry))
+			status, message, code = http.StatusTooManyRequests, "Too many authentication failures", "auth_rate_limit"
+		}
+		if compat.IsPath(r.URL.Path) {
+			compat.Error(w, status, message, "", code)
+		} else {
+			http.Error(w, strings.ToLower(http.StatusText(status)), status)
+		}
 	}
+}
+
+type authWindow struct {
+	until time.Time
+	count int
+}
+
+// Keep bounded state by transport IP. Valid credentials skip this path.
+func (d *Dashboard) authRetryAfter(remote string) int {
+	source, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		source = ""
+	}
+	now := time.Now()
+	d.authMu.Lock()
+	defer d.authMu.Unlock()
+	if d.authFailures == nil {
+		d.authFailures = make(map[string]authWindow)
+	}
+	window := d.authFailures[source]
+	if !now.Before(window.until) {
+		const duration = 30 * time.Second
+		if len(d.authFailures) >= 64 {
+			for ip, entry := range d.authFailures {
+				if !now.Before(entry.until) {
+					delete(d.authFailures, ip)
+				}
+			}
+			if len(d.authFailures) >= 64 {
+				return int(duration / time.Second)
+			}
+		}
+		window = authWindow{until: now.Add(duration)}
+	}
+	if window.count >= 10 {
+		return int((window.until.Sub(now) + time.Second - 1) / time.Second)
+	}
+	window.count++
+	d.authFailures[source] = window
+	return 0
 }

@@ -32,6 +32,33 @@ type diagnostic struct {
 	Remedy string `json:"remedy,omitempty"`
 }
 
+func healthcheck(args []string) error {
+	flags := fs("healthcheck")
+	addr := flags.String("addr", "127.0.0.1:8787", "numeric loopback dashboard address")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	host, port, err := net.SplitHostPort(*addr)
+	if err != nil || port == "" || !net.ParseIP(host).IsLoopback() {
+		return errors.New("healthcheck requires a numeric loopback address with port")
+	}
+	client := &http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     &http.Transport{},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	res, err := client.Get("http://" + *addr + "/readyz")
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("Host readiness returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
 func doctor(args []string) error {
 	f := fs("doctor")
 	directory := f.String("dir", config.DefaultDir(), "configuration directory")

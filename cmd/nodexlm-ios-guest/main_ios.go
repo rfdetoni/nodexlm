@@ -10,8 +10,6 @@ import "C"
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -60,22 +58,20 @@ func NodexIOSFree(value *C.char) {
 
 //export NodexIOSPair
 func NodexIOSPair(endpoint, code, name *C.char) *C.char {
-	ep := strings.TrimRight(C.GoString(endpoint), "/")
-	u, err := url.Parse(ep)
-	if err != nil || u.Scheme != "https" || !pairing.SameLAN(net.ParseIP(u.Hostname())) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return errorResponse(errors.New("enter the Host HTTPS LAN IP and port"))
+	ep, err := pairing.LANOrigin(C.GoString(endpoint))
+	if err != nil {
+		return errorResponse(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	offer, der, err := pairing.FetchUntrustedOffer(ctx, ep)
-	if err != nil {
-		return errorResponse(errors.New("cannot obtain Host pairing offer"))
+	wireCode := strings.TrimSpace(C.GoString(code))
+	if _, invitation := pairing.InvitationPin(wireCode); !invitation {
+		wireCode = pairing.Normalize(wireCode)
 	}
-	if err = pairing.VerifyOffer(C.GoString(code), offer, der); err != nil {
+	pin, err := pairing.EnrollmentPin(ctx, ep, wireCode, "")
+	if err != nil {
 		return errorResponse(err)
 	}
-	sum := sha256.Sum256(der)
-	pin := hex.EncodeToString(sum[:])
 	client, err := netclient.New(ep, "", "")
 	if err != nil {
 		return errorResponse(err)
@@ -86,7 +82,7 @@ func NodexIOSPair(endpoint, code, name *C.char) *C.char {
 	}
 	profile := protocol.Device{Name: C.GoString(name), Platform: "ios", Architecture: "arm64", CPUCount: 1}
 	var cred protocol.Credential
-	_, err = client.Request(ctx, http.MethodPost, "/v1/pairing/enroll", map[string]any{"code": pairing.Normalize(C.GoString(code)), "device": profile}, &cred)
+	_, err = client.Request(ctx, http.MethodPost, "/v1/pairing/enroll", map[string]any{"code": wireCode, "device": profile}, &cred)
 	if err != nil {
 		return errorResponse(errors.New("Host rejected enrollment"))
 	}

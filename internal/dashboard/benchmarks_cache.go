@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,8 +16,8 @@ import (
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 )
 
-// Fingerprints tie persisted benchmarks to model bytes, native options and the
-// bundled runtime revision. Missing or changed files invalidate the sample.
+// Invalidate performance samples on metadata or sampled content changes.
+// This inexpensive fingerprint is independent of artifact integrity checks.
 func (m *Manager) benchmarkSignature(s Settings, model string) string {
 	path, err := modelPath(m.modelDir, model)
 	if err != nil {
@@ -29,21 +31,27 @@ func (m *Manager) benchmarkSignature(s Settings, model string) string {
 	if err != nil {
 		return ""
 	}
-	var parts [][2]int64
+	parts := sha256.New()
+	var block [4096]byte
 	for _, name := range names {
-		part, err := os.Lstat(filepath.Join(filepath.Dir(path), name))
-		if err != nil || !part.Mode().IsRegular() {
+		if !sampleBenchmarkFile(filepath.Join(filepath.Dir(path), name), block[:], parts) {
 			return ""
 		}
-		parts = append(parts, [2]int64{part.Size(), part.ModTime().UnixNano()})
 	}
-	// Both Trellis A/B modes use the same reviewed source and separate
-	// sealed builds. Do not tie their common workload identity to whether
-	// a local-only binary has been installed (or rehash it under m.mu).
-	// The actual native topology is recorded separately in each sample.
 	if strings.Contains(strings.ToLower(model), "-nople") {
-		if ple, err := os.Stat(filepath.Join(m.modelDir, "Qwen3.8-Flash-Next-PLE-Q8_0.gguf")); err == nil {
-			parts = append(parts, [2]int64{ple.Size(), ple.ModTime().UnixNano()})
+		ple := filepath.Join(m.modelDir, "Qwen3.8-Flash-Next-PLE-Q8_0.gguf")
+		if _, err := os.Lstat(ple); !os.IsNotExist(err) && !sampleBenchmarkFile(ple, block[:], parts) {
+			return ""
+		}
+	}
+	if m.binary != "" && m.binary != "llama-server" {
+		binary, err := exec.LookPath(m.binary)
+		if err != nil {
+			return ""
+		}
+		binary, err = filepath.EvalSymlinks(binary)
+		if err != nil || !sampleBenchmarkFile(binary, block[:], parts) {
+			return ""
 		}
 	}
 	s.Model, s.Distributed, s.PlacementStrategy = "", false, ""
@@ -58,15 +66,44 @@ func (m *Manager) benchmarkSignature(s Settings, model string) string {
 		Bundle   string   `json:"bundle"`
 		Schema   int      `json:"schema"`
 
-		Parts      [][2]int64 `json:"parts"`
-		Trellis    string     `json:"trellis"`
-		TrellisRPC string     `json:"trellis_rpc"`
-	}{s, info.Size(), info.ModTime().UnixNano(), llamaruntime.Version, llamaruntime.BundledRPCRelease(), 6, parts, llamaruntime.TrellisSourceCommit, llamaruntime.TrellisRPCRelease})
+		Parts      []byte `json:"parts"`
+		Trellis    string `json:"trellis"`
+		TrellisRPC string `json:"trellis_rpc"`
+	}{s, info.Size(), info.ModTime().UnixNano(), llamaruntime.Version, llamaruntime.BundledRPCRelease(), 7, parts.Sum(nil), llamaruntime.TrellisSourceCommit, llamaruntime.TrellisRPCRelease})
 	if err != nil {
 		return ""
 	}
 	sha := sha256.Sum256(value)
 	return fmt.Sprintf("%x", sha[:])
+}
+
+func sampleBenchmarkFile(path string, block []byte, digest io.Writer) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return false
+	}
+	_, _ = fmt.Fprintf(digest, "%d:%d:", info.Size(), info.ModTime().UnixNano())
+	tail := max(int64(0), info.Size()-int64(len(block)))
+	for _, offset := range []int64{0, tail / 2, tail} {
+		n := int(min(info.Size()-offset, int64(len(block))))
+		if _, err := file.ReadAt(block[:n], offset); err != nil {
+			return false
+		}
+		_, _ = digest.Write(block[:n])
+		if tail == 0 {
+			break
+		}
+	}
+	return true
 }
 
 func benchmarkModel(key string) string {
@@ -80,8 +117,15 @@ func benchmarkModel(key string) string {
 }
 
 func (m *Manager) loadBenchmarks() {
-	body, err := os.ReadFile(filepath.Join(m.dir, "benchmarks.json"))
+	file, err := os.Open(filepath.Join(m.dir, "benchmarks.json"))
 	if err != nil {
+		return
+	}
+	defer file.Close()
+	const maxBenchmarkCacheBytes = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(file, maxBenchmarkCacheBytes+1))
+	if err != nil || len(body) > maxBenchmarkCacheBytes {
+		slog.Warn("Ignoring unreadable or oversized benchmark cache")
 		return
 	}
 	var records []InferenceSample

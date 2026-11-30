@@ -110,7 +110,7 @@ fn config(host: String, port: u16, node: String, token: String, cert: Vec<u8>, s
         algorithms: provider.signature_verification_algorithms,
     };
     let mut tls = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions().map_err(|_| "Invalid TLS configuration")?
+        .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_| "Invalid TLS configuration")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
@@ -250,10 +250,19 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut r: R, mut w: W
     loop {
         let n = r.read(&mut buffer.0).await?;
         if n == 0 { return Ok(()); }
-        w.write_all(&buffer.0[..n]).await?;
-        w.flush().await?;
+        write_rpc(&mut w, &[], &buffer.0[..n]).await?;
     }
 }
+async fn write_rpc<W: AsyncWrite + Unpin>(w: &mut W, header: &[u8], payload: &[u8]) -> io::Result<()> {
+    timeout(Duration::from_secs(120), async {
+        if !header.is_empty() {
+            w.write_all(header).await?;
+        }
+        w.write_all(payload).await?;
+        w.flush().await
+    }).await.map_err(|_| timed_out())?
+}
+
 async fn bridge<A, B>(a: A, b: B) -> io::Result<()>
 where A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin
 {
@@ -268,7 +277,11 @@ async fn relay(cfg: &Config, c: Arc<Control>) -> Result<(), RelayError> {
     let tcp = timeout(Duration::from_secs(7), TcpStream::connect((cfg.host.as_str(), cfg.port)))
         .await.map_err(|_| timed_out())??;
     tcp.set_nodelay(true)?;
-    socket2::SockRef::from(&tcp).set_keepalive(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(4);
+    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
     let mut remote = timeout(Duration::from_secs(10), cfg.tls.connect(cfg.server_name.clone(), tcp))
         .await.map_err(|_| timed_out())??;
     if let Some(alpn) = remote.get_ref().1.alpn_protocol() {

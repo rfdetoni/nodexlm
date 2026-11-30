@@ -46,3 +46,48 @@ func TestParallelKVAccountsForEachContext(t *testing.T) {
 		t.Fatal("incorrect parallel KV estimate")
 	}
 }
+
+func TestAdmissionBoundsWaitingRequestsAndFreesCancelledSlot(t *testing.T) {
+	m := &Manager{engine: &local.Managed{}, current: "model", admission: make(chan struct{}, 1)}
+	req := protocol.ChatRequest{Model: "model"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, done := make(chan struct{}), make(chan error, 2)
+	go func() {
+		done <- m.withGeneration(ctx, req, func(ctx context.Context, _ *local.Managed, _ protocol.ChatRequest) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	<-started
+	waiting, stopWaiting := context.WithCancel(ctx)
+	go func() { done <- m.withGeneration(waiting, req, nil) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		m.mu.Lock()
+		queued := m.generationRequests == 2
+		m.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second request did not enter the waiting slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := m.withGeneration(ctx, req, nil); err != protocol.ErrInferenceCapacity {
+		t.Fatalf("excess request: %v", err)
+	}
+	stopWaiting()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("cancelled active request: %v", err)
+	}
+	if err := m.withGeneration(t.Context(), req, func(context.Context, *local.Managed, protocol.ChatRequest) error { return nil }); err != nil {
+		t.Fatalf("slots leaked: %v", err)
+	}
+}

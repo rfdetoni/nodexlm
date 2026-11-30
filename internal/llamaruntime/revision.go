@@ -25,12 +25,13 @@ type runtimeRevision struct {
 	RPCProtocolPatch byte `json:"rpc_protocol_patch"`
 }
 
-// RPCProtocolVersion is the exact native wire version of the reviewed source.
-func RPCProtocolVersion() (byte, byte) {
-	return revision.RPCProtocolMajor, revision.RPCProtocolMinor
+// RPCWireVersion is the exact wire ABI of the pinned native runtime.
+func RPCWireVersion(trellis bool) [3]byte {
+	if trellis {
+		return [3]byte{10, 0, 3}
+	}
+	return [3]byte{revision.RPCProtocolMajor, revision.RPCProtocolMinor, revision.RPCProtocolPatch}
 }
-
-func RPCProtocolPatch() byte { return revision.RPCProtocolPatch }
 
 func BundledParallelRPCUploadsSupported() bool {
 	return revision.ParallelRPCUploads

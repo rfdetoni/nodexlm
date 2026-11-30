@@ -39,7 +39,7 @@ func runtimesCommand(args []string) error {
 	var err error
 	switch *id {
 	case "llama.cpp":
-		binary, _, err = llamaruntime.Ensure(c, *home, "auto")
+		binary, _, err = llamaruntime.EnsureDistributed(c, *home, "auto")
 	case "trellis":
 		binary, err = llamaruntime.EnsureTrellis(c, *home, "cpu")
 	case "mistralrs":

@@ -15,15 +15,11 @@ import (
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
 )
 
-// preflightRPCGuests validates the selected native workers through the local
+// preflightRPCGuestsRuntime validates the selected native workers through the local
 // authenticated relays *before* starting llama-server. CONNECT plus HELLO
 // is insufficient: the actual GGML buffer allocation, SET_TENSOR and
 // GET_TENSOR roundtrip must also work before attempting a multi-GB upload.
 // Probes are concurrent across nodes and serial per native device.
-func preflightRPCGuests(ctx context.Context, selected []clusterplan.Candidate, endpoints []string, available ...RPCGuest) error {
-	return preflightRPCGuestsRuntime(ctx, false, selected, endpoints, available...)
-}
-
 func preflightRPCGuestsRuntime(ctx context.Context, trellis bool, selected []clusterplan.Candidate, endpoints []string, available ...RPCGuest) error {
 	if len(selected) != len(endpoints) {
 		return fmt.Errorf("RPC preflight requires one authenticated relay per selected Guest")

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
-	"github.com/rfdetoni/nodexlm/internal/hardware"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/local"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
@@ -18,8 +17,11 @@ import (
 
 // medianInferenceSample chooses a real measured run, not an average that
 // could mask a first-token or scheduling outlier.
-func medianInferenceSample(samples []InferenceSample) InferenceSample {
+func medianInferenceSample(samples []InferenceSample, byLatency bool) InferenceSample {
 	sort.SliceStable(samples, func(i, j int) bool {
+		if byLatency {
+			return samples[i].ElapsedMilliseconds < samples[j].ElapsedMilliseconds
+		}
 		return samples[i].TokensPerSecond < samples[j].TokensPerSecond
 	})
 	return samples[len(samples)/2]
@@ -137,12 +139,12 @@ func (m *Manager) benchmarkSeriesDuration(ctx context.Context, model, nodeID str
 			}
 		}
 		row := benchmarkRound{RPCStatsBefore: snapshot()}
-		sample, err := m.measureInferenceDuration(roundCtx, settings, model, nodeID, extended, provider, duration, fixed)
+		sample, err := m.measureInferenceDuration(roundCtx, settings, model, nodeID, extended, provider, duration, 0, fixed)
 		if err != nil {
 			return nil, err
 		}
 		row.Inference, row.RPCStatsAfter = sample, snapshot()
-		if len(rows) > 0 && (sample.BenchmarkTopology != rows[0].Inference.BenchmarkTopology || sample.RateBasis != rows[0].Inference.RateBasis || sample.Fingerprint != rows[0].Inference.Fingerprint) {
+		if len(rows) > 0 && (sample.BenchmarkTopology != rows[0].Inference.BenchmarkTopology || sample.RateBasis != rows[0].Inference.RateBasis || sample.HardwareIdentity != rows[0].Inference.HardwareIdentity || sample.Fingerprint != rows[0].Inference.Fingerprint) {
 			return nil, errors.New("benchmark topology, rate basis or fingerprint changed between rounds")
 		}
 		rows = append(rows, row)
@@ -170,20 +172,16 @@ func (m *Manager) benchmarkSeriesDuration(ctx context.Context, model, nodeID str
 }
 
 func (m *Manager) measureInference(ctx context.Context, settings Settings, model, nodeID string, extended bool, provider func() []RPCGuest, frozen ...*benchmarkPlacement) (InferenceSample, error) {
-	return m.measureInferenceDuration(ctx, settings, model, nodeID, extended, provider, 0, frozen...)
+	return m.measureInferenceDuration(ctx, settings, model, nodeID, extended, provider, 0, 0, frozen...)
 }
 
-func (m *Manager) measureInferenceDuration(ctx context.Context, settings Settings, model, nodeID string, extended bool, provider func() []RPCGuest, duration time.Duration, frozen ...*benchmarkPlacement) (InferenceSample, error) {
+func (m *Manager) measureInferenceDuration(ctx context.Context, settings Settings, model, nodeID string, extended bool, provider func() []RPCGuest, duration time.Duration, maxMedianMS float64, frozen ...*benchmarkPlacement) (InferenceSample, error) {
 	benchmarkPhase(ctx, "inspect", "")
 	if settings.VisionProjector != "" {
 		return InferenceSample{}, errors.New("text inference benchmarks require vision projector disabled")
 	}
 	settings.Model = model
 	path, err := modelPath(m.modelDir, model)
-	if err != nil {
-		return InferenceSample{}, err
-	}
-	size, err := local.ModelSize(path)
 	if err != nil {
 		return InferenceSample{}, err
 	}
@@ -195,15 +193,11 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	if meta.Trellis {
 		settings = trellisBenchmarkSettings(settings, nodeID)
 	}
-	benchmarkPhase(ctx, "memory", fmt.Sprintf("%d blocks; %.2f GiB", meta.BlockCount, float64(size)/(1<<30)))
-	profile := hardware.Collect("Host", nil)
-	if meta.Trellis {
-		profile = trellisHostProfile(profile, settings)
-	}
-	hostBudget, err := m.hostBudget(settings, profile)
+	size, hostBudget, hostIdentity, err := m.measureModelBudget(path, settings, meta)
 	if err != nil {
 		return InferenceSample{}, err
 	}
+	benchmarkPhase(ctx, "memory", fmt.Sprintf("%d blocks; %.2f GiB", meta.BlockCount, float64(size)/(1<<30)))
 	if nodeID != "" && settings.ParallelSlots > 1 {
 		return InferenceSample{}, errors.New("RPC benchmark requires a single inference slot")
 	}
@@ -216,34 +210,18 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		}
 	}
 	benchmarkPhase(ctx, "runtime", "")
-	binary := m.binary
-	if meta.Trellis {
-		if nodeID != "" {
-			binary, _, err = llamaruntime.EnsureTrellisRPC(ctx, m.dir)
-		} else {
-			binary, err = llamaruntime.EnsureTrellis(ctx, m.dir, settings.HostGPU)
-		}
-		if err == nil {
-			benchmarkPhase(ctx, "runtime", "resolving PLE dependencies")
-			_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
-		}
-	} else if local.ManagedWholeModelBackend(local.EffectiveBackend(settings.Backend)) {
-		if nodeID != "" {
-			return InferenceSample{}, errors.New("whole-model benchmark cannot target NodexLM RPC Guests")
-		}
-		binary = ""
-	} else if nodeID != "" {
-		if binary == "" || binary == "llama-server" {
-			binary, _, err = llamaruntime.EnsureDistributed(ctx, m.dir, effectiveHostRuntimeBackend(settings.HostGPU))
-		}
+	if nodeID != "" && local.ManagedWholeModelBackend(local.EffectiveBackend(settings.Backend)) {
+		return InferenceSample{}, errors.New("whole-model benchmark cannot target NodexLM RPC Guests")
+	}
+	var binary string
+	if meta.Trellis && nodeID != "" {
+		binary, _, err = llamaruntime.EnsureTrellisRPC(ctx, m.dir)
 	} else {
-		if (binary == "" || binary == "llama-server") && settings.HostGPU == "cuda" {
-			binary, _, err = llamaruntime.EnsureDistributed(ctx, m.dir, "cuda")
-		} else if (binary == "" || binary == "llama-server") && (settings.HostGPU == "vulkan" || settings.HostGPU == "metal") {
-			binary, _, err = llamaruntime.Ensure(ctx, m.dir, settings.HostGPU)
-		} else {
-			binary, err = llamaruntime.AutoExecutable(ctx, m.dir, binary)
-		}
+		binary, err = m.resolveServer(ctx, settings, meta, nodeID != "")
+	}
+	if meta.Trellis && err == nil {
+		benchmarkPhase(ctx, "runtime", "resolving PLE dependencies")
+		_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
 	}
 	if err != nil {
 		return InferenceSample{}, err
@@ -282,14 +260,16 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 				return InferenceSample{}, errors.New("fixed Host GPU is no longer available")
 			}
 		} else {
-			selection, err = m.chooseRPC(settings, meta, uint64(size), hostBudget, guests)
+			measurements := m.placementMeasurements(settings)
+			measurements.hostIdentity = hostIdentity
+			selection, placement, err = m.planRPC(settings, meta, uint64(size), hostBudget, guests, measurements)
 			if err != nil {
 				return InferenceSample{}, err
 			}
 			if len(selection.Guests) == 0 {
 				return InferenceSample{}, errors.New("placement selected Host only; choose capacity strategy to measure a cluster")
 			}
-			placement, layers = planRPCDevices(selection, guests, meta, settings, uint64(size)), selection.LocalLayers
+			layers = selection.LocalLayers
 			if len(placement.Devices) > 0 && layers > 0 && settings.GPULayers != "0" {
 				device := discoverHostGPU(ctx, binary, settings.HostGPU)
 				placement, layers = withHostGPU(placement, layers, meta.BlockCount, settings.HostGPU, device, settings.GPULayers)
@@ -365,6 +345,16 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		// Preserve Guest ID prefixes used by the existing RPC traffic reports.
 		topology += ":trellis-cpu-host"
 	}
+	hardwareIdentity := hostIdentity
+	if nodeID != "" {
+		if nodeID != "cluster" && len(loadGuests) == 1 {
+			hardwareIdentity = loadGuests[0].BenchmarkIdentity
+		} else {
+			for _, guest := range loadGuests {
+				hardwareIdentity += ":" + guest.BenchmarkIdentity
+			}
+		}
+	}
 	defer func() {
 		benchmarkPhase(ctx, "cleanup", "")
 		engine.Close()
@@ -403,6 +393,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 			return InferenceSample{}, err
 		}
 		sample.BenchmarkTopology = topology
+		sample.HardwareIdentity = hardwareIdentity
 		sample.LoadMilliseconds = loadMilliseconds
 		sample.Fingerprint = m.benchmarkSignature(requested, model)
 		return sample, nil
@@ -423,9 +414,14 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		}
 		measurements = append(measurements, sample)
 		benchmarkMeasured(ctx, "sample", "", i+1, runs, sample)
+		// Two slow runs already fix the lower bound of a three-run median.
+		if i == 1 && maxMedianMS > 0 && measurements[0].ElapsedMilliseconds >= maxMedianMS &&
+			sample.ElapsedMilliseconds >= maxMedianMS {
+			break
+		}
 	}
 	// A median resists a single noisy network, thermal or scheduling outlier.
-	sample := medianInferenceSample(slices.Clone(measurements))
+	sample := medianInferenceSample(slices.Clone(measurements), maxMedianMS > 0)
 	sample.Measurements = measurements
 	if extended {
 		sample.Workloads = benchmarkWorkloads(ctx, engine, key, request, settings.ContextTokens)
@@ -435,9 +431,10 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	}
 	sample.NativeSystemInfo = engine.SystemInfo()
 	sample.BenchmarkTopology = topology
+	sample.HardwareIdentity = hardwareIdentity
 	sample.LoadMilliseconds = loadMilliseconds
 	sample.Kind = "benchmark"
-	sample.Runs = runs
+	sample.Runs = len(measurements)
 	sample.MeasuredAt = time.Now()
 	sample.Fingerprint = m.benchmarkSignature(requested, model)
 	if sample.Fingerprint == "" {

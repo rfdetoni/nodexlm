@@ -54,7 +54,12 @@ func New(base, token, nodeID string) (*Client, error) {
 	}
 	dial := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	t := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial.DialContext, MaxIdleConns: 4, MaxIdleConnsPerHost: 2, IdleConnTimeout: 60 * time.Second, ResponseHeaderTimeout: 35 * time.Second, ForceAttemptHTTP2: true}
-	return &Client{Base: strings.TrimRight(base, "/"), Token: token, NodeID: nodeID, HTTP: &http.Client{Transport: t}}, nil
+	return &Client{Base: strings.TrimRight(base, "/"), Token: token, NodeID: nodeID, HTTP: &http.Client{
+		Transport: t,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}, nil
 }
 func (c *Client) Request(ctx context.Context, method, path string, input, output any) (int, error) {
 	var body io.Reader
@@ -65,12 +70,22 @@ func (c *Client) Request(ctx context.Context, method, path string, input, output
 		}
 		body = bytes.NewReader(raw)
 	}
+	return c.request(ctx, method, path, body, "application/json", output)
+}
+
+// UploadJobStream keeps a single authenticated request open for the generation.
+func (c *Client) UploadJobStream(ctx context.Context, id string, body io.Reader) error {
+	_, err := c.request(ctx, http.MethodPost, "/v1/nodes/jobs/"+id+"/stream", body, "application/x-ndjson", nil)
+	return err
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader, contentType string, output any) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, body)
 	if err != nil {
 		return 0, err
 	}
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	if c.NodeID != "" {
@@ -106,6 +121,9 @@ func (c *Client) UseRoots(pool *x509.CertPool) error {
 // InsecureSkipVerify disables default verification exclusively because the
 // certificate is verified in VerifyConnection against the pre-authenticated pin.
 func (c *Client) UsePinnedCertificate(hexDigest string) error {
+	if !strings.HasPrefix(c.Base, "https://") {
+		return errors.New("certificate pinning requires HTTPS")
+	}
 	expected, err := hex.DecodeString(hexDigest)
 	if err != nil || len(expected) != sha256.Size {
 		return errors.New("invalid coordinator certificate pin")
@@ -115,6 +133,8 @@ func (c *Client) UsePinnedCertificate(hexDigest string) error {
 		return errors.New("unsupported transport")
 	}
 	t.Proxy = nil // Paired LAN nodes must connect directly without a proxy.
+	t.MaxIdleConns = 8
+	t.MaxIdleConnsPerHost = 8
 	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {

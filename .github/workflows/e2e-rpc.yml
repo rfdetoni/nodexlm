@@ -3,7 +3,7 @@ name: Real RPC end-to-end
 # Explicit dispatch and targeted E2E changes keep native tests out of routine PR builds.
 on:
   pull_request:
-    paths: ['.github/workflows/e2e-rpc.yml', 'scripts/e2e-rpc.py', 'scripts/test-console.cjs', 'internal/dashboard/benchmark.go', 'internal/dashboard/benchmark_placement.go', 'internal/dashboard/benchmark_placement_test.go']
+    paths: ['.github/workflows/e2e-rpc.yml', 'scripts/e2e-rpc.py', 'scripts/test-console.cjs', 'internal/dashboard/benchmark.go', 'internal/dashboard/benchmark_placement.go', 'internal/dashboard/benchmark_placement_test.go', 'internal/rpcmesh/**', 'internal/local/stream.go', 'internal/dashboard/recovery.go', 'internal/dashboard/chat.go', 'internal/dashboard/pool.go', 'internal/dashboard/selection.go', 'internal/local/gguf.go', 'internal/coordinator/jobs.go', 'internal/worker/runner.go', 'internal/openai/stream.go']
   workflow_dispatch:
   push:
     branches: [main]
@@ -79,6 +79,7 @@ jobs:
           NODE_PATH: ${{ runner.temp }}/browser/node_modules
           NODEXLM_UI_CHECK: ${{ format('{0}/scripts/test-console.cjs', github.workspace) }}
           NODEXLM_TEST_DEVICE_MICROBENCH: '1'
+          NODEXLM_TEST_GUEST_FAILURE: '1'
           NODEXLM_RPC_DIRECTIONAL_BENCH: '1'
           NODEXLM_TEST_GUEST_COUNT: ${{ github.event_name == 'pull_request' && '2' || '1' }}
         run: python3 scripts/e2e-rpc.py

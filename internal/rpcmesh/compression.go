@@ -74,6 +74,7 @@ type framedConn struct {
 
 	compressed bytes.Buffer
 	deflater   *flate.Writer
+	writeFrame []byte
 
 	// After two consecutive incompressible large frames, sample only
 	// every eighth frame until a worthwhile compression ratio returns.
@@ -179,15 +180,22 @@ func (c *framedConn) Write(p []byte) (int, error) {
 		}
 		var header [8]byte
 		binary.BigEndian.PutUint32(header[:4], uint32(size))
-		binary.BigEndian.PutUint32(header[4:], uint32(len(wire)))
-		if err := writeRPCProbe(c.Conn, header[:]); err != nil {
+		wireLen := len(wire)
+		binary.BigEndian.PutUint32(header[4:], uint32(wireLen))
+		// Combine frames small enough for a TLS record. For larger transfers
+		// the extra copy and retained buffer did not reduce TCP writes.
+		if len(wire)+len(header) <= 16<<10 {
+			c.writeFrame = append(c.writeFrame[:0], header[:]...)
+			wire = append(c.writeFrame, wire...)
+			c.writeFrame = wire
+		} else if err := writeRPCProbe(c.Conn, header[:]); err != nil {
 			return total, err
 		}
 		if err := writeRPCProbe(c.Conn, wire); err != nil {
 			return total, err
 		}
 		if c.stats != nil {
-			c.stats.framedWireToGuest.Add(uint64(len(wire) + len(header)))
+			c.stats.framedWireToGuest.Add(uint64(wireLen + len(header)))
 			c.stats.framedNativeToGuest.Add(uint64(size))
 		}
 		total += size

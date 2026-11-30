@@ -33,7 +33,15 @@ jobs:
           cache: true
       - name: Check dependencies for known vulnerabilities
         run: |
-          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: Static analysis (scheduled or requested)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: go vet ./...
+      - name: Fuzz transport, pairing and runtime parsing (scheduled or requested)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          go test ./internal/rpcmesh -run '^$' -fuzz '^FuzzFramedRPCRead$' -fuzztime 60s -parallel 2
+          go test ./internal/rpcmesh -run '^$' -fuzz '^FuzzRPCProgressFragmentation$' -fuzztime 60s -parallel 2
+          go test ./internal/pairing -run '^$' -fuzz '^FuzzVerifyOfferRejectsMalformedDiscovery$' -fuzztime 60s -parallel 2
+          go test ./internal/llamaruntime -run '^$' -fuzz '^FuzzRuntimeArchivePath$' -fuzztime 60s -parallel 2
+          go test ./internal/protocol -run '^$' -fuzz '^FuzzPeerGrantVerification$' -fuzztime 60s -parallel 2

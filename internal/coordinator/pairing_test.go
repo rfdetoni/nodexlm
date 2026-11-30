@@ -3,6 +3,7 @@
 package coordinator
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,12 +11,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"github.com/rfdetoni/nodexlm/internal/pairing"
-	"github.com/rfdetoni/nodexlm/internal/protocol"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/netclient"
+	"github.com/rfdetoni/nodexlm/internal/pairing"
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
 func TestPairingEnrollAndRenew(t *testing.T) {
@@ -111,5 +116,82 @@ func TestRevocationInvalidatesNode(t *testing.T) {
 	lease := call(t, h, "POST", "/v1/nodes/lease", cred.Token, cred.NodeID, map[string]any{"models": []string{"test"}})
 	if lease.Code != 401 {
 		t.Fatalf("revoked node still works: %d", lease.Code)
+	}
+}
+
+func TestTLSInvitationIsBoundAndSingleUse(t *testing.T) {
+	s, err := New(adminSecret, joinSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := httptest.NewTLSServer(s.LANHandler())
+	defer host.Close()
+	if err := s.PreparePairing(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: host.Certificate().Raw})); err != nil {
+		t.Fatal(err)
+	}
+	code, err := s.StartPairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := map[string]string{"code": code}
+	path := "/v1/pairing/invitation"
+	if res := call(t, s.LANHandler(), http.MethodPost, path, "", "", issue); res.Code != http.StatusNotFound {
+		t.Fatalf("LAN handler exposed the invitation issuer: %d", res.Code)
+	}
+	if res := call(t, s.Handler(), http.MethodPost, path, "", "", issue); res.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated invitation issuer returned %d", res.Code)
+	}
+	issued := call(t, s.Handler(), http.MethodPost, path, adminSecret, "", issue)
+	var invitation struct {
+		Value string `json:"invite"`
+		TTL   int64  `json:"expires_in_ms"`
+	}
+	if issued.Code != http.StatusOK || json.Unmarshal(issued.Body.Bytes(), &invitation) != nil ||
+		invitation.TTL <= 0 || invitation.TTL > time.Minute.Milliseconds() {
+		t.Fatal("invitation was not issued within the pairing session lifetime")
+	}
+	invite := invitation.Value
+	pin, err := pairing.EnrollmentPin(context.Background(), host.URL, invite, "")
+	if err != nil || pairing.VerifyFingerprint(host.Certificate().Raw, pin) != nil {
+		t.Fatal("invitation did not carry the TLS certificate pin")
+	}
+	if _, err := pairing.EnrollmentPin(context.Background(), host.URL, invite, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("accepted invitation for a different pinned Host")
+	}
+	payload := map[string]any{"code": invite, "device": protocol.Device{Name: "invite", Platform: "linux", CPUCount: 1}}
+	if res := call(t, s.LANHandler(), http.MethodPost, "/v1/pairing/enroll", "", "", payload); res.Code != http.StatusUnauthorized {
+		t.Fatalf("plaintext invitation got %d", res.Code)
+	}
+	client, err := netclient.New(host.URL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.UsePinnedCertificate(pin); err != nil {
+		t.Fatal(err)
+	}
+	defer client.HTTP.CloseIdleConnections()
+	statuses := make(chan int, 2)
+	for range 2 {
+		go func() {
+			var credential protocol.Credential
+			status, _ := client.Request(context.Background(), http.MethodPost, "/v1/pairing/enroll", payload, &credential)
+			statuses <- status
+		}()
+	}
+	a, b := <-statuses, <-statuses
+	if min(a, b) != http.StatusCreated || max(a, b) != http.StatusUnauthorized {
+		t.Fatalf("concurrent redemption statuses: %d, %d", a, b)
+	}
+
+	invite, _, err = s.PairingInvitation(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartPairing(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	payload["code"] = invite
+	if status, _ := client.Request(context.Background(), http.MethodPost, "/v1/pairing/enroll", payload, nil); status != http.StatusUnauthorized {
+		t.Fatalf("replaced session admitted invitation: %d", status)
 	}
 }

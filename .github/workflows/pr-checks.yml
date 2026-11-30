@@ -14,6 +14,7 @@ on:
       - 'scripts/**'
       - 'benchmarks/**'
       - 'install.sh'
+      - 'install.ps1'
       - '.github/workflows/pr-checks.yml'
       - '.github/workflows/rpc-platforms.yml'
       - 'internal/llamaruntime/patches/**'
@@ -49,7 +50,7 @@ jobs:
             git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files"
             for scope in windows native; do
               case "$scope" in
-                windows) pattern='^(internal/config/|go\.(mod|sum)$|\.github/workflows/pr-checks\.yml$)' ;;
+                windows) pattern='^(internal/config/|install\.ps1$|go\.(mod|sum)$|\.github/workflows/pr-checks\.yml$)' ;;
                 native) pattern='^(internal/llamaruntime/(revision\.json|patch\.go|patches/)|scripts/optimized-rpc-backend-search\.patch$|\.github/workflows/pr-checks\.yml$)' ;;
               esac
               if grep -Eq "$pattern" "$RUNNER_TEMP/changed-files"; then value=true; else value=false; fi
@@ -103,7 +104,7 @@ jobs:
           done
 
   windows-config:
-    name: Windows secrets restart regression
+    name: Windows secrets and installer checks
     needs: go
     if: needs.go.outputs.windows == 'true'
     runs-on: windows-latest
@@ -117,3 +118,11 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go test ./internal/config -run 'TestEnsureSecretsPersistsAcrossRestarts|TestReadSecretsRejectsLooseUnixPermissions' -count=1
+      - name: Parse Windows installer
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path install.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { throw ($errors | Out-String) }

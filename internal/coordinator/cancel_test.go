@@ -61,3 +61,51 @@ func TestRevokedWorkerCannotFinishJob(t *testing.T) {
 		t.Fatal(res.Code)
 	}
 }
+
+func TestRenewableJobLeaseCannotReviveOrPublishLateResult(t *testing.T) {
+	s, _ := New(adminSecret, joinSecret)
+	h := s.Handler()
+	enrolled := call(t, h, http.MethodPost, "/v1/nodes/enroll", joinSecret, "", protocol.Enrollment{
+		Device: protocol.Device{Name: "worker", Platform: "linux", CPUCount: 1},
+	})
+	var cred protocol.Credential
+	if err := json.Unmarshal(enrolled.Body.Bytes(), &cred); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.queueJob(protocol.ChatRequest{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, h, http.MethodPost, "/v1/nodes/lease", cred.Token, cred.NodeID, protocol.Device{
+		Models: []string{"m"}, RenewableJobLease: true,
+	})
+	var assignment protocol.Job
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &assignment) != nil || assignment.RenewalSeconds == 0 {
+		t.Fatalf("renewable assignment failed: %d %s", res.Code, res.Body)
+	}
+	s.mu.Lock()
+	s.events[job.ID].leaseUntil = time.Now().Add(time.Second)
+	s.mu.Unlock()
+	path := "/v1/nodes/jobs/" + job.ID + "/renew"
+	if res := call(t, h, http.MethodPost, path, cred.Token, cred.NodeID, nil); res.Code != http.StatusOK {
+		t.Fatalf("renewal failed: %d %s", res.Code, res.Body)
+	}
+	s.mu.Lock()
+	extended := time.Until(s.events[job.ID].leaseUntil)
+	s.events[job.ID].leaseUntil = time.Now().Add(-time.Second)
+	s.mu.Unlock()
+	if extended < renewableJobTTL/2 {
+		t.Fatal("renewal did not extend the active assignment")
+	}
+	if res := call(t, h, http.MethodPost, path, cred.Token, cred.NodeID, nil); res.Code != http.StatusConflict {
+		t.Fatalf("expired lease revived: %d", res.Code)
+	}
+	if res := call(t, h, http.MethodPost, "/v1/nodes/result/"+job.ID, cred.Token, cred.NodeID, protocol.JobResult{Result: "late"}); res.Code != http.StatusConflict {
+		t.Fatalf("late result accepted: %d", res.Code)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.jobs[job.ID].Status != "failed" || s.nodes[cred.NodeID].active != "" {
+		t.Fatal("expired assignment was not fenced and released")
+	}
+}

@@ -39,29 +39,31 @@ func placementBenchmarks(samples []InferenceSample, fingerprint string, now time
 }
 
 type placementMeasurements struct {
-	samples     []InferenceSample
-	fingerprint string
-	now         time.Time
+	samples      []InferenceSample
+	fingerprint  string
+	now          time.Time
+	hostIdentity string
 }
 
 func (m *Manager) placementMeasurements(s Settings) placementMeasurements {
 	return placementMeasurements{samples: m.InferenceSamples(), fingerprint: m.benchmarkSignature(s, s.Model), now: time.Now()}
 }
 
-// chooseRPC is used both for preview and actual native model loading.
-func (m *Manager) chooseRPC(s Settings, meta local.GGUFInfo, size uint64, hostBudget uint64, guests []RPCGuest) (clusterplan.Selection, error) {
-	return m.chooseRPCWithMeasurements(s, meta, size, hostBudget, guests, m.placementMeasurements(s))
+func (m *Manager) planRPC(s Settings, meta local.GGUFInfo, size, hostBudget uint64, guests []RPCGuest, measurements placementMeasurements) (clusterplan.Selection, RPCDevicePlacement, error) {
+	selection, err := m.selectRPC(s, meta, size, hostBudget, guests, measurements)
+	if err != nil {
+		return selection, RPCDevicePlacement{}, err
+	}
+	selection = preferGPUAcrossGuests(selection, guests, meta, s, size)
+	devices := planRPCDevices(selection, guests, meta, s, size)
+	if len(selection.Guests) > 0 && len(devices.Devices) == 0 &&
+		(s.RPCNativeScheduler || selectedMultiGPU(selection, guests) || knownRPCPlacement(selection, guests)) {
+		return clusterplan.Selection{}, RPCDevicePlacement{}, errors.New("RPC split exceeds individual CPU/GPU budget; reduce context or add capacity")
+	}
+	return selection, devices, nil
 }
 
-func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, size uint64, hostBudget uint64, guests []RPCGuest, measurements placementMeasurements) (result clusterplan.Selection, resultErr error) {
-	defer func() {
-		if resultErr == nil {
-			result = preferGPUAcrossGuests(result, guests, meta, s, size)
-		}
-		if resultErr == nil && len(result.Guests) > 0 && (s.RPCNativeScheduler || selectedMultiGPU(result, guests) || knownRPCPlacement(result, guests)) && len(planRPCDevices(result, guests, meta, s, size).Devices) == 0 {
-			result, resultErr = clusterplan.Selection{}, errors.New("RPC split exceeds individual CPU/GPU budget; reduce context or add capacity")
-		}
-	}()
+func (m *Manager) selectRPC(s Settings, meta local.GGUFInfo, size, hostBudget uint64, guests []RPCGuest, measurements placementMeasurements) (result clusterplan.Selection, resultErr error) {
 	if explicitPrimary(s.PrimaryNode) {
 		return choosePrimary(s, meta, size, hostBudget, guests)
 	}
@@ -78,6 +80,15 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 	}
 	allSamples = filtered
 	samples := placementBenchmarks(allSamples, fingerprint, measurements.now)
+	if samples[s.Model].HardwareIdentity != measurements.hostIdentity {
+		delete(samples, s.Model)
+	}
+	for _, guest := range guests {
+		key := s.Model + "@" + guest.ID
+		if samples[key].HardwareIdentity != guest.BenchmarkIdentity {
+			delete(samples, key)
+		}
+	}
 	// A suspect aggregate cluster rate is not a per-node placement rate.
 	for _, sample := range allSamples {
 		if !sample.Suspect || sample.Fingerprint != fingerprint || sample.Kind != "benchmark" {
@@ -150,7 +161,7 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 		validatePlacementMemory(meta, s, size, hostBudget, nil) == nil &&
 		meta.BlockCount > 0 {
 		var best *RPCGuest
-		var bestSpeed float64
+		bestCold := math.Inf(1)
 		// Require 15% headroom before claiming an RPC advantage. Small
 		// network fluctuations must not trigger topology thrashing.
 		if hostSpeed > 0 && size <= ^uint64(0)/115 {
@@ -159,15 +170,17 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 				guest := &guests[i]
 				sample := samples[s.Model+"@"+guest.ID]
 				measured := sample.TokensPerSecond
-				if measured <= hostSpeed*1.15 || measured <= bestSpeed ||
-					sample.RateBasis != hostSample.RateBasis || guest.CapacityBytes < required {
+				cold := sample.LoadMilliseconds + sample.ElapsedMilliseconds
+				if measured <= hostSpeed*1.15 || cold >= bestCold ||
+					sample.RateBasis != hostSample.RateBasis || guest.CapacityBytes < required ||
+					!winsWholeModelWorkload(hostSample, sample) {
 					continue
 				}
 				candidate := clusterplan.Candidate{ID: guest.ID, CapacityBytes: guest.CapacityBytes}
 				if validatePlacementMemory(meta, s, size, 0, []clusterplan.Candidate{candidate}) != nil {
 					continue
 				}
-				best, bestSpeed = guest, measured
+				best, bestCold = guest, cold
 			}
 		}
 		if best != nil {
@@ -181,7 +194,7 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 				LocalLayers: 0,
 				Guests:      []clusterplan.Candidate{{ID: best.ID, CapacityBytes: best.CapacityBytes}},
 				Excluded:    excluded,
-				Reason:      "Single remote Guest benchmark exceeded Host-only decode by at least 15%; no layer splitting between Host and Guest",
+				Reason:      "Single RPC Guest won the same workload including prefill and cold load, and beat Host decode by at least 15%",
 			}, nil
 		}
 		excluded := make([]string, 0, len(guests))
@@ -190,7 +203,7 @@ func (m *Manager) chooseRPCWithMeasurements(s Settings, meta local.GGUFInfo, siz
 		}
 		return clusterplan.Selection{
 			LocalLayers: int(meta.BlockCount), Excluded: excluded,
-			Reason: "Host-only memory admission passed; keep sequential decode local unless the same benchmark proves a whole-model Guest at least 15% faster. Capacity mode remains available explicitly",
+			Reason: "Host-only memory admission passed; keep sequential decode local unless the same benchmark proves a single RPC Guest improves decode, total latency and cold load. Capacity mode remains available explicitly",
 		}, nil
 	}
 	candidates := make([]clusterplan.Candidate, 0, len(guests))
@@ -335,4 +348,15 @@ func knownRPCPlacement(selection clusterplan.Selection, available []RPCGuest) bo
 		}
 	}
 	return true
+}
+
+func winsWholeModelWorkload(host, guest InferenceSample) bool {
+	if host.ElapsedMilliseconds <= 0 || guest.ElapsedMilliseconds <= 0 ||
+		host.LoadMilliseconds <= 0 || guest.LoadMilliseconds <= 0 ||
+		host.Tokens <= 0 || guest.Tokens != host.Tokens || guest.PromptTokens != host.PromptTokens {
+		return false
+	}
+	return guest.ElapsedMilliseconds < host.ElapsedMilliseconds &&
+		guest.LoadMilliseconds+guest.ElapsedMilliseconds < host.LoadMilliseconds+host.ElapsedMilliseconds &&
+		(host.PromptMilliseconds <= 0 || guest.PromptMilliseconds > 0 && guest.PromptMilliseconds <= host.PromptMilliseconds)
 }

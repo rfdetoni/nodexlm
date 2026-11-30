@@ -15,7 +15,7 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		return nil
 	}
 	now := time.Now()
-	major, minor := llamaruntime.RPCProtocolVersion()
+	wire := llamaruntime.RPCWireVersion(false)
 	p := protocol.RuntimePolicy{
 		ClusterID:       s.clusterID,
 		Epoch:           s.epoch,
@@ -24,9 +24,9 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		Engine:          "llama.cpp",
 		SourceCommit:    llamaruntime.SourceCommit,
 		Release:         llamaruntime.BundledRPCRelease(),
-		RPCMajor:        major,
-		RPCMinor:        minor,
-		RPCPatch:        llamaruntime.RPCProtocolPatch(),
+		RPCMajor:        wire[0],
+		RPCMinor:        wire[1],
+		RPCPatch:        wire[2],
 		ArchiveSHA256:   llamaruntime.PublishedRPCDigests(),
 		IssuedAt:        now.Unix(),
 		ExpiresAt:       now.Add(2 * time.Minute).Unix(),
@@ -36,7 +36,8 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		p.ExperimentalGPU = trellisDesktop(n.device) && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") == "1"
 		p.SourceCommit = llamaruntime.TrellisSourceCommit
 		p.Release = llamaruntime.TrellisRPCRelease
-		p.RPCMajor, p.RPCMinor, p.RPCPatch = 10, 0, 3
+		wire := llamaruntime.RPCWireVersion(true)
+		p.RPCMajor, p.RPCMinor, p.RPCPatch = wire[0], wire[1], wire[2]
 		p.ArchiveSHA256 = nil // pinned source build, not an unverified archive
 	}
 	policy, err := protocol.SignRuntimePolicy(s.authorityPriv, p)
@@ -60,14 +61,15 @@ func trellisEligible(d protocol.Device) bool {
 
 func trellisRuntimeMatches(cap protocol.RuntimeCapability) bool {
 	return cap.RPCSourceCommit == llamaruntime.TrellisSourceCommit &&
-		cap.RPCProtocolMajor == 10 && cap.RPCProtocolMinor == 0 && cap.RPCProtocolPatch == 3
+		cap.MatchesRPCWire(llamaruntime.RPCWireVersion(true))
 }
 
 // A native identity change fences existing relays even if the source commit
 // is unchanged (e.g. backend topology or protocol patch changed).
 func rpcIdentityChanged(old, next protocol.RuntimeCapability) bool {
 	return old.RPCSourceCommit != "" &&
-		(old.RPCSourceCommit != next.RPCSourceCommit ||
+		(old.Engine != next.Engine || old.Version != next.Version ||
+			old.RPCSourceCommit != next.RPCSourceCommit ||
 			old.RPCProtocolMajor != next.RPCProtocolMajor ||
 			old.RPCProtocolMinor != next.RPCProtocolMinor ||
 			old.RPCProtocolPatch != next.RPCProtocolPatch ||
@@ -91,7 +93,11 @@ func (s *Server) SetTrellisRPC(enabled bool) int {
 			}
 			continue
 		}
-		if cap.RPCSourceCommit != llamaruntime.SourceCommit && cap.RPCSourceCommit != llamaruntime.TrellisSourceCommit {
+		// An authenticated Android preflight may announce a packaged candidate
+		// before any native process starts. Provisioning eligibility is separate
+		// from actual tunnel admission, which still requires the exact ABI.
+		candidate := n.device.Platform == "android" && cap.TrellisAndroidCandidate
+		if !candidate && cap.RPCSourceCommit != llamaruntime.SourceCommit && cap.RPCSourceCommit != llamaruntime.TrellisSourceCommit {
 			continue
 		}
 		if changed {

@@ -14,8 +14,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/catalog"
@@ -115,29 +115,81 @@ func (e *Engine) Generate(ctx context.Context, request protocol.ChatRequest) (st
 	return out.Choices[0].Message.Content, nil
 }
 
-// Scan GGUF files with a bounded read. Never load model weights into Go RAM.
+// ModelInventory is the display-only view of the model directory. The load
+// path validates GGUF independently before execution.
+type ModelInventory struct {
+	mu      sync.Mutex
+	entries map[string]modelInventoryEntry
+}
+
+type modelInventoryEntry struct {
+	parts  []os.FileInfo
+	record protocol.ModelRecord
+}
+
 func Models(root string) ([]protocol.ModelRecord, error) {
+	return (&ModelInventory{}).Models(root)
+}
+
+func (m *ModelInventory) Models(root string) ([]protocol.ModelRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	dirs, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
+	entries := make(map[string]modelInventoryEntry, len(dirs))
 	items := make([]protocol.ModelRecord, 0)
 	for _, d := range dirs {
 		if d.IsDir() || !strings.EqualFold(filepath.Ext(d.Name()), ".gguf") {
 			continue
 		}
-		p := filepath.Join(root, d.Name())
-		meta, err := InspectGGUF(p)
+		first := filepath.Join(root, d.Name())
+		names, err := catalog.ShardNames(d.Name())
 		if err != nil {
 			continue
 		}
-		size, err := ModelSize(p)
-		if err != nil {
-			continue // incomplete model set must not be selectable in the UI
+		parts := make([]os.FileInfo, 0, len(names))
+		for _, name := range names {
+			info, err := os.Lstat(filepath.Join(root, name))
+			if err != nil || !info.Mode().IsRegular() {
+				break
+			}
+			parts = append(parts, info)
 		}
-		items = append(items, protocol.ModelRecord{Name: d.Name(), Size: size, Architecture: meta.Architecture, MoE: meta.IsMoE, ExpertCount: meta.ExpertCount, ActiveExperts: meta.ActiveExperts})
+		if len(parts) != len(names) {
+			continue
+		}
+
+		old, ok := m.entries[first]
+		same := ok && len(old.parts) == len(parts)
+		if same {
+			for i, info := range parts {
+				previous := old.parts[i]
+				if !os.SameFile(info, previous) || info.Size() != previous.Size() || !info.ModTime().Equal(previous.ModTime()) {
+					same = false
+					break
+				}
+			}
+		}
+		if !same {
+			meta, err := InspectGGUF(first)
+			if err != nil {
+				continue
+			}
+			size, err := ModelSize(first)
+			if err != nil {
+				continue
+			}
+			old = modelInventoryEntry{parts: parts, record: protocol.ModelRecord{
+				Name: d.Name(), Size: size, Architecture: meta.Architecture,
+				MoE: meta.IsMoE, ExpertCount: meta.ExpertCount, ActiveExperts: meta.ActiveExperts,
+			}}
+		}
+		entries[first] = old
+		items = append(items, old.record)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	m.entries = entries
 	return items, nil
 }
 

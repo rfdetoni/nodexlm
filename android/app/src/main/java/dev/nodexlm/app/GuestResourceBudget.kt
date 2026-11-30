@@ -16,19 +16,3 @@ internal object GuestResourceBudget {
         return maxOf(systemFloor, chosen)
     }
 }
-
-// Claim-driven growth retains two standby streams without eagerly opening
-// eight TLS sessions. Shrinking is intentionally deferred: closing a blocked
-// TLS reader can race the Host's claim marker and lose a native RPC session.
-internal class RpcTunnelBudget(private val maximum: Int = 8) {
-    init { require(maximum in 2..8) }
-    private var started = 0
-
-    @Synchronized
-    fun grow(claimed: Long): IntRange {
-        val desired = (claimed.coerceIn(0, maximum.toLong()).toInt() + 2).coerceAtMost(maximum)
-        val old = started
-        started = maxOf(started, desired)
-        return old until started
-    }
-}

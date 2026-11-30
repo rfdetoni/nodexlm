@@ -203,3 +203,43 @@ func TestTrellisPLERequiresDocumentedSidecar(t *testing.T) {
 		t.Fatalf("PLE path %q: %v", got, err)
 	}
 }
+
+func TestModelInventoryInvalidatesReplacedFilesAndMissingShards(t *testing.T) {
+	root := t.TempDir()
+	first := filepath.Join(root, "model-00001-of-00002.gguf")
+	second := filepath.Join(root, "model-00002-of-00002.gguf")
+	dense := ggufTestFile("llama", 0, 0)
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, dense, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var inventory ModelInventory
+	list, err := inventory.Models(root)
+	if err != nil || len(list) != 1 || list[0].Architecture != "llama" {
+		t.Fatalf("list=%v error=%v", list, err)
+	}
+	changed := filepath.Join(root, "replacement")
+	if err := os.WriteFile(changed, ggufTestFile("qwen2", 0, 0), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := os.Stat(first); err != nil {
+		t.Fatal(err)
+	} else if err = os.Chtimes(changed, old.ModTime(), old.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(changed, first); err != nil {
+		t.Fatal(err)
+	}
+	list, err = inventory.Models(root)
+	if err != nil || len(list) != 1 || list[0].Architecture != "qwen2" {
+		t.Fatalf("replaced file: list=%v error=%v", list, err)
+	}
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	list, err = inventory.Models(root)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("missing shard: list=%v error=%v", list, err)
+	}
+}

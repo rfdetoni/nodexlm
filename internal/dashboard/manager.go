@@ -13,6 +13,7 @@ import (
 	"os"
 	urlpath "path"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,6 +102,24 @@ func managedFromSettings(s Settings, binary, modelPath, alias, draftPath string)
 	}
 }
 
+func (m *Manager) resolveServer(ctx context.Context, s Settings, meta local.GGUFInfo, rpc bool) (string, error) {
+	if meta.Trellis {
+		return llamaruntime.EnsureTrellis(ctx, m.dir, s.HostGPU)
+	}
+	if local.ManagedWholeModelBackend(local.EffectiveBackend(s.Backend)) {
+		return "", nil
+	}
+	if m.binary != "" && m.binary != "llama-server" {
+		return m.binary, nil
+	}
+	backend := s.HostGPU
+	if rpc {
+		backend = effectiveHostRuntimeBackend(backend)
+	}
+	server, _, err := llamaruntime.EnsureDistributed(ctx, m.dir, backend)
+	return server, err
+}
+
 type Download struct {
 	ShardCount  int                               `json:"shard_count,omitempty"`
 	Name        string                            `json:"name"`
@@ -116,8 +135,9 @@ type Manager struct {
 	poolCancel            context.CancelFunc
 	mu                    sync.Mutex
 	poolMu                sync.Mutex
+	modelInventory        local.ModelInventory
 	applyMu               sync.Mutex
-	residents             map[string]*Manager
+	residents             map[string]*residentModel
 	closed                bool
 	samples               map[string]InferenceSample
 	microbenchAttempts    map[string]time.Time
@@ -134,6 +154,7 @@ type Manager struct {
 	generationSeconds     float64
 	chatMu                sync.RWMutex
 	admission             chan struct{}
+	generationRequests    int
 	dir, modelDir, binary string
 	settings              Settings
 	engine                *local.Managed
@@ -149,6 +170,7 @@ type Manager struct {
 	loadUploadPlan        *inferenceTopology
 	loadRPCBaseline       map[string]rpcmesh.TunnelStats
 	loadedRPCSessions     map[string]rpcmesh.TunnelStats
+	modelAliases          map[string]string
 	rpcStatsProvider      func() map[string]rpcmesh.TunnelStats
 	loadCancel            context.CancelFunc
 	loadCancelRequested   bool
@@ -172,7 +194,7 @@ func NewManager(dir, modelDir, binary string) (*Manager, error) {
 	if err := os.MkdirAll(modelDir, 0700); err != nil {
 		return nil, err
 	}
-	m := &Manager{residents: map[string]*Manager{}, samples: map[string]InferenceSample{}, admission: make(chan struct{}, 1), dir: dir, modelDir: modelDir, binary: binary, settings: Settings{Threads: min(256, max(1, hardware.PhysicalCPUCount())), ContextTokens: 2048, GPULayers: "auto", PlacementStrategy: "speed", Distributed: true}}
+	m := &Manager{residents: map[string]*residentModel{}, samples: map[string]InferenceSample{}, admission: make(chan struct{}, 1), dir: dir, modelDir: modelDir, binary: binary, settings: Settings{Threads: min(256, max(1, hardware.PhysicalCPUCount())), ContextTokens: 2048, GPULayers: "auto", PlacementStrategy: "speed", Distributed: true}}
 	b, err := os.ReadFile(filepath.Join(dir, "runtime.json"))
 	if err == nil {
 		if err = json.Unmarshal(b, &m.settings); err != nil {
@@ -195,10 +217,11 @@ func NewManager(dir, modelDir, binary string) (*Manager, error) {
 // loopback-only relay. CapacityBytes is a conservative available weight budget.
 // No model bytes are copied to the Guest filesystem.
 type RPCGuest struct {
-	ID            string
-	Name          string
-	Endpoint      string
-	CapacityBytes uint64
+	ID                string
+	Name              string
+	Endpoint          string
+	CapacityBytes     uint64
+	BenchmarkIdentity string
 	// RPCDeviceKinds mirrors the worker's native ggml-rpc-server order.
 	// nil means unknown/legacy: never assume whether that Guest exposes CPU.
 	RPCDeviceKinds []string
@@ -224,8 +247,27 @@ func (m *Manager) SetRPCStatsProvider(provider func() map[string]rpcmesh.TunnelS
 	defer m.mu.Unlock()
 	m.rpcStatsProvider = provider
 }
-func (m *Manager) Models() ([]protocol.ModelRecord, error) { return local.Models(m.modelDir) }
-func (m *Manager) Settings() Settings                      { m.mu.Lock(); defer m.mu.Unlock(); return m.settings }
+func (m *Manager) hostRuntime() protocol.RuntimeCapability {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.engine == nil {
+		return protocol.RuntimeCapability{Installed: len(m.residents) > 0}
+	}
+	if m.engine.TrellisRuntime {
+		return protocol.RuntimeCapability{Engine: "trellis", Version: llamaruntime.TrellisRPCRelease, Installed: true}
+	}
+	engine := local.EffectiveBackend(m.engine.Backend)
+	runtime := protocol.RuntimeCapability{Engine: engine, Installed: true}
+	if engine == local.BackendLlama && (m.binary == "" || m.binary == "llama-server") {
+		runtime.Version = llamaruntime.Version
+	}
+	return runtime
+}
+
+func (m *Manager) Models() ([]protocol.ModelRecord, error) {
+	return m.modelInventory.Models(m.modelDir)
+}
+func (m *Manager) Settings() Settings { m.mu.Lock(); defer m.mu.Unlock(); return m.settings }
 func (m *Manager) State() map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -664,27 +706,23 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 		if model.BlockCount == 0 {
 			return errors.New("model lacks GGUF block_count needed for distributed placement")
 		}
-		size, err := local.ModelSize(path)
+		size, hostCapacity, identity, err := m.measureModelBudget(path, s, meta)
 		if err != nil {
 			return err
 		}
-		name, _ := os.Hostname()
-		profile := hardware.Collect(name, nil)
-		if meta.Trellis {
-			profile = trellisHostProfile(profile, s)
-		}
-		hostCapacity, budgetErr := m.hostBudget(s, profile)
-		if budgetErr != nil {
-			return budgetErr
-		}
-		selection, selectErr := m.chooseRPC(s, model, uint64(size), hostCapacity, guests)
+		measurements := m.placementMeasurements(s)
+		measurements.hostIdentity = identity
+		selection, plannedDevices, selectErr := m.planRPC(s, model, uint64(size), hostCapacity, guests, measurements)
 		if selectErr != nil && expectedTrellisGuests > 0 && len(guests) < expectedTrellisGuests {
 			m.setPhase("provisioning_trellis_guests")
 			// A slow-to-start compatible Guest may be required for the
 			// capacity plan. Reevaluate as provisioning progresses.
 			waitErr := waitRuntimeCondition(ctx, 20*time.Minute, func() bool {
-				guests = filterRPCGuests(provider(), excluded)
-				selection, selectErr = m.chooseRPC(s, model, uint64(size), hostCapacity, guests)
+				next := filterRPCGuests(provider(), excluded)
+				if !reflect.DeepEqual(guests, next) {
+					guests = next
+					selection, plannedDevices, selectErr = m.planRPC(s, model, uint64(size), hostCapacity, guests, measurements)
+				}
 				return selectErr == nil || len(guests) >= expectedTrellisGuests
 			})
 			if waitErr != nil {
@@ -696,7 +734,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			return selectErr
 		}
 		localLayers = selection.LocalLayers
-		devicePlacement = planRPCDevices(selection, guests, model, s, uint64(size))
+		devicePlacement = plannedDevices
 		modelBlocks = model.BlockCount
 		loadedMeta, loadedSize, loadedBudget = model, uint64(size), hostCapacity
 		loadedSelection, loadedGuests = selection, guests
@@ -738,18 +776,9 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	} else {
 		// The preview and the actual local load must use the same memory
 		// guard. Do not silently ignore high-context KV on the Host.
-		size, sizeErr := local.ModelSize(path)
-		if sizeErr != nil {
-			return sizeErr
-		}
-		name, _ := os.Hostname()
-		profile := hardware.Collect(name, nil)
-		if meta.Trellis {
-			profile = trellisHostProfile(profile, s)
-		}
-		hostCapacity, budgetErr := m.hostBudget(s, profile)
-		if budgetErr != nil {
-			return budgetErr
+		size, hostCapacity, _, err := m.measureModelBudget(path, s, meta)
+		if err != nil {
+			return err
 		}
 		loadedMeta, loadedSize, loadedBudget = meta, uint64(size), hostCapacity
 		if modelExceedsBudget(uint64(size), hostCapacity) {
@@ -767,29 +796,18 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	// Speed preference may legitimately choose Host-only while the user
 	// keeps distributed capability enabled in settings.
 	usingRPC := s.Distributed && len(rpcEndpoints) > 0
-	if meta.Trellis {
-		if usingRPC {
-			resolved, s.HostGPU, trellisHostDevice, err = resolveTrellisHostRPC(ctx, m.dir, requestedHostGPU,
-				requestedGPULayers, s, meta, localLayers, devicePlacement)
-		} else {
-			m.resetTrellisRPC()
-			resolved, err = llamaruntime.EnsureTrellis(ctx, m.dir, s.HostGPU)
-		}
-		if err == nil {
-			m.setPhase("resolving_model_dependencies")
-			_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
-		}
-	} else if local.ManagedWholeModelBackend(local.EffectiveBackend(s.Backend)) {
-		// Whole-model backends are separately resolved by local.Managed.
-		resolved = ""
-	} else if usingRPC && (m.binary == "" || m.binary == "llama-server") {
-		resolved, _, err = llamaruntime.EnsureDistributed(ctx, m.dir, effectiveHostRuntimeBackend(s.HostGPU))
-	} else if (m.binary == "" || m.binary == "llama-server") && s.HostGPU == "cuda" {
-		resolved, _, err = llamaruntime.EnsureDistributed(ctx, m.dir, "cuda")
-	} else if (m.binary == "" || m.binary == "llama-server") && (s.HostGPU == "vulkan" || s.HostGPU == "metal") {
-		resolved, _, err = llamaruntime.Ensure(ctx, m.dir, s.HostGPU)
+	if meta.Trellis && usingRPC {
+		resolved, s.HostGPU, trellisHostDevice, err = resolveTrellisHostRPC(ctx, m.dir, requestedHostGPU,
+			requestedGPULayers, s, meta, localLayers, devicePlacement)
 	} else {
-		resolved, err = llamaruntime.AutoExecutable(ctx, m.dir, m.binary)
+		if meta.Trellis {
+			m.resetTrellisRPC()
+		}
+		resolved, err = m.resolveServer(ctx, s, meta, usingRPC)
+	}
+	if meta.Trellis && err == nil {
+		m.setPhase("resolving_model_dependencies")
+		_, err = local.EnsureTrellisPLE(ctx, path, meta, nil)
 	}
 	if err != nil {
 		return err
@@ -857,7 +875,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	m.engine = engine
 	m.loadedRPCSessions = nil
 	if usingRPC && m.rpcStatsProvider != nil {
-		m.loadedRPCSessions = m.rpcStatsProvider()
+		m.loadedRPCSessions = modelRPCSessions(m.loadRPCNodes, m.loadRPCBaseline, m.rpcStatsProvider())
 	}
 	m.loadedTopology = buildInferenceTopology(s, loadedMeta, loadedSize, loadedBudget, loadedSelection, loadedGuests, devicePlacement, engine)
 	m.loadUploadPlan = nil
@@ -919,7 +937,7 @@ func (m *Manager) Close() {
 	m.closed = true
 	poolCancel := m.poolCancel
 	children := m.residents
-	m.residents = map[string]*Manager{}
+	m.residents = map[string]*residentModel{}
 	done := m.downloadDone
 	if m.cancel != nil {
 		m.cancel()
@@ -1124,10 +1142,6 @@ func (m *Manager) fetchModelPart(ctx context.Context, source, target string, off
 		m.mu.Unlock()
 	})
 }
-
-// publishModelPart is exclusive even on filesystems that do not implement
-// hard links. O_EXCL prevents overwriting a concurrently created model.
-func publishModelPart(stage, target string) error { return catalog.PublishFile(stage, target) }
 
 func (m *Manager) CancelDownload() {
 	m.mu.Lock()

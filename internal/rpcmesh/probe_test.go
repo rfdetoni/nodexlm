@@ -43,8 +43,8 @@ func startProbeServer(t *testing.T, behavior string) (string, <-chan error) {
 		}
 		var response [36]byte
 		binary.LittleEndian.PutUint64(response[:8], 28)
-		response[8], response[9] = llamaruntime.RPCProtocolVersion()
-		response[10] = llamaruntime.RPCProtocolPatch()
+		wire := llamaruntime.RPCWireVersion(false)
+		copy(response[8:11], wire[:])
 		if behavior == "patch" {
 			response[10]++
 		}

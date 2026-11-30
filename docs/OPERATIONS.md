@@ -30,11 +30,21 @@ The cluster-plan preview uses actual GGUF block metadata and complete shard size
 
 ## Cancellation and scheduling
 
-Disconnecting a Host SSE client cancels its native HTTP request. Unload cancels an active generation/load. Queued-worker requests are notified through channels; `priority` (-10..10, default 0) orders jobs stably within the bounded queue. `DELETE /v1/jobs/ID` cancels queued/running jobs. Go and upgraded Android standalone workers check lease state every second and cancel their backend/native generation. Legacy workers without that protocol may finish their current generation before their lease is reclaimed.
+Disconnecting a Host SSE client cancels its native HTTP request. Unload cancels an active generation/load. Host model admission allows one waiter per active slot and returns HTTP 429 with `Retry-After` when full. Queued-worker requests are notified through channels; `priority` (-10..10, default 0) orders jobs stably within the bounded queue. `DELETE /v1/jobs/ID` cancels queued/running jobs. Go and upgraded Android standalone workers check lease state every second and cancel their backend/native generation. Legacy workers without that protocol may finish their current generation before their lease is reclaimed.
+
+
+Update the Host and standalone desktop/Android Guests together. A streaming
+job sends one authenticated NDJSON upload to `POST /v1/nodes/jobs/{id}/stream`;
+each line is a JSON object, with a `[DONE]` line before closing the request.
+A successful job result requires an acknowledged upload. Existing pairing
+credentials can be used after the applications are updated.
+
+Linux memory admission caps host memory by the effective cgroup limit and
+remaining headroom, including mounted ancestor limits where visible.
 
 ## Android
 
-The patched Android RPC service uses a filesystem Unix socket within private app storage, connected through `LocalSocket`. Patched POSIX desktop bundles also support private Unix sockets; Windows/legacy runtimes use random loopback TCP and require a dedicated account/machine. Thermal status SEVERE always stops the service. Settings add charging-only operation, battery threshold and an hour window (including overnight windows). Restart the Guest after changing preferences. A safety stop posts its reason; restarting requires a deliberate user action. CPU/Vulkan and background behavior require physical-device validation.
+The patched Android RPC service uses a filesystem Unix socket within private app storage, connected by the Rust transport. Patched POSIX desktop bundles also support private Unix sockets; Windows/legacy runtimes use random loopback TCP and require a dedicated account/machine. Thermal status SEVERE always stops the service. Settings add charging-only operation, battery threshold and an hour window (including overnight windows). Restart the Guest after changing preferences. A safety stop posts its reason; restarting requires a deliberate user action. CPU/Vulkan and background behavior require physical-device validation.
 
 ## Docker
 
@@ -44,7 +54,22 @@ On Linux, `docker compose up --build -d` starts an unprivileged Host with a pers
 
 CLI release archives carry GitHub artifact attestations and a CycloneDX inventory (`nodexlm.cdx.json`) of the CLI, Go standard library, declared Go modules and shipped archives/packages. Separately downloaded native runtimes are outside this CLI SBOM. Review their pinned revision/hashes independently.
 
-Set `NODEXLM_VERIFY_PROVENANCE=1` for the POSIX installer or use `install.ps1 -VerifyProvenance` to require `gh attestation verify --repo rfdetoni/nodexlm` before executing the downloaded binary. GitHub CLI and any credentials it requires must already be configured. Old releases without attestations fail this mode. Checksums still protect transfer integrity when provenance verification is not requested. This is artifact provenance, not Authenticode or a third-party security audit.
+Stable desktop installation requires GitHub CLI and a SLSA attestation from
+`rfdetoni/nodexlm/.github/workflows/desktop-binaries.yml` on a GitHub-hosted
+runner. Edge supports the same verification with
+`NODEXLM_VERIFY_PROVENANCE=1` or `install.ps1 -VerifyProvenance`.
+
+For offline verification, provide the archive, `SHA256SUMS.txt` and the
+`<archive>.intoto.jsonl` attestation bundle in `NODEXLM_OFFLINE_RELEASE_DIR`.
+Set `NODEXLM_ATTESTATION_TRUSTED_ROOT` to a trusted root provisioned separately.
+On Windows use `-OfflineReleaseDirectory` and `-TrustedRoot`. The archive
+is executed only after both checksum and publisher verification succeed.
+
+A desktop operator can set `NODEXLM_RPC_MIRROR_URL` to a public HTTPS base
+containing `<pinned-release>/<archive>`. The runtime uses the compiled-in
+digest and rejects redirects and private resolved addresses. A failed explicit
+mirror request is returned to the operator.
+
 
 The default remains experimental `edge` until a stable release exists; `NODEXLM_CHANNEL=stable` opts into GitHub's latest stable release. No stable version is invented by the installer.
 

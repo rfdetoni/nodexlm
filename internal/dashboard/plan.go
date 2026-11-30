@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
-	"github.com/rfdetoni/nodexlm/internal/hardware"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/local"
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
@@ -78,18 +77,10 @@ func (m *Manager) Plan() (map[string]any, error) {
 			provider = trellisProvider
 		}
 	}
-	size, err := local.ModelSize(path)
-	if err != nil {
-		return nil, err
-	}
 	if meta.BlockCount == 0 {
 		return nil, errors.New("GGUF block_count is unavailable")
 	}
-	profile := hardware.Collect("Host", nil)
-	if meta.Trellis {
-		profile = trellisHostProfile(profile, settings)
-	}
-	host, err := m.hostBudget(settings, profile)
+	size, host, identity, err := m.measureModelBudget(path, settings, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +100,8 @@ func (m *Manager) Plan() (map[string]any, error) {
 			guests = provider()
 		}
 		measurements := m.placementMeasurements(settings)
-		selection, selectErr := m.chooseRPCWithMeasurements(settings, meta, uint64(size), host, guests, measurements)
+		measurements.hostIdentity = identity
+		selection, devices, selectErr := m.planRPC(settings, meta, uint64(size), host, guests, measurements)
 		if selectErr != nil {
 			return nil, selectErr
 		}
@@ -118,7 +110,6 @@ func (m *Manager) Plan() (map[string]any, error) {
 		if len(selection.GuestLayers) > 0 && len(selection.GuestLayers) == len(selection.Guests) && len(meta.BlockBytes) == int(meta.BlockCount) {
 			hostWeight = meta.NonBlockBytes + blockWeight(meta, 0, localLayers)
 		}
-		devices := planRPCDevices(selection, guests, meta, settings, uint64(size))
 		suggestions = append(suggestions, m.kvPlacementSuggestion(settings, meta, uint64(size), host, guests, selection, devices, measurements)...)
 		excluded = selection.Excluded
 		selectionReason = selection.Reason
@@ -245,11 +236,10 @@ func (m *Manager) kvPlacementSuggestion(s Settings, meta local.GGUFInfo, size, h
 	s.KVCacheType = "q8_0"
 	// Retain the original controlled rates only for this memory what-if.
 	// Do not persist them or treat them as measured q8_0 throughput.
-	alternative, err := m.chooseRPCWithMeasurements(s, meta, size, host, guests, measurements)
+	alternative, optimized, err := m.planRPC(s, meta, size, host, guests, measurements)
 	if err != nil {
 		return nil
 	}
-	optimized := planRPCDevices(alternative, guests, meta, s, size)
 	improved := len(alternative.Guests) < len(original.Guests)
 	for id, mode := range devices.Modes {
 		if mode == "gpu+ram" && optimized.Modes[id] == "gpu" {

@@ -13,18 +13,20 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
 type Forward func(context.Context, string, string, []byte, func(int, http.Header, io.Reader) error) error
 type Handler struct {
-	Forward  Forward
-	Decision Forward
-	Target   http.HandlerFunc
-	Models   func() []string
-	Observe  func(string, []byte, time.Duration)
-	Timeout  func(string) time.Duration
-	Vision   func(string) bool
-	store    responseStore
+	Forward      Forward
+	Decision     Forward
+	Target       http.HandlerFunc
+	Models       func() []string
+	ResolveModel func(string) (string, bool)
+	Observe      func(string, []byte, time.Duration)
+	Vision       func(string) bool
+	store        responseStore
 }
 
 func IsPath(path string) bool {
@@ -104,6 +106,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(input, "target_node")
+	if h.ResolveModel != nil {
+		canonical, loaded := h.ResolveModel(model)
+		if !loaded {
+			Error(w, 404, "Requested model is not loaded", "model", "model_not_found")
+			return
+		}
+		model = canonical
+		input["model"], _ = json.Marshal(model)
+	}
 	legacy := path == "/v1/chat/completions" && usesLegacy(input)
 	stream := false
 	if raw := input["stream"]; len(raw) > 0 && string(raw) != "null" {
@@ -143,12 +154,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	started := false
-	limit := 4 * time.Minute
-	if h.Timeout != nil {
-		limit = h.Timeout(model)
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), limit)
-	defer cancel()
+	ctx := r.Context()
 	err = h.Forward(ctx, model, path, raw, func(status int, headers http.Header, reader io.Reader) error {
 		if status < 200 || status >= 300 {
 			body, e := io.ReadAll(io.LimitReader(reader, 1<<20))
@@ -160,10 +166,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return errResponseWritten
 		}
 		if stream && strings.HasPrefix(headers.Get("Content-Type"), "text/event-stream") {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("X-Accel-Buffering", "no")
-			started = true
-			return relayStream(ctx, w, reader, path, legacy, previousResponse, func(body []byte) {
+			return relayStream(ctx, w, reader, path, legacy, previousResponse, &started, func(body []byte) {
 				if keep {
 					h.remember(body, history, owner)
 				}
@@ -214,10 +217,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Error(w, api.Status, api.Message, api.Param, api.Code)
 			} else {
 				status := 502
+				if errors.Is(err, protocol.ErrInferenceCapacity) {
+					status = http.StatusTooManyRequests
+					w.Header().Set("Retry-After", "1")
+				}
 				if errors.Is(err, context.DeadlineExceeded) {
 					status = 504
 				}
-				Error(w, status, err.Error(), "", "inference_error")
+				code, message := protocol.InferenceError(err)
+				Error(w, status, message, "", code)
 			}
 		} else {
 			_ = streamError(w, path, err)

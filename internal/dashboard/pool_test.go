@@ -18,7 +18,7 @@ func TestPrimaryLoadRechecksPoolLimitAfterWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An additional model can finish between beginLoad and poolMu admission.
-	m.residents = map[string]*Manager{"one": {}, "two": {}, "three": {}, "four": {}}
+	m.residents = map[string]*residentModel{"one": {}, "two": {}, "three": {}, "four": {}}
 	if err := m.runLoad(context.Background()); err == nil || !strings.Contains(err.Error(), "four models") {
 		t.Fatalf("fifth resident accepted: %v", err)
 	}

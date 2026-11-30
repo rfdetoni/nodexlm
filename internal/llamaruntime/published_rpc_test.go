@@ -43,30 +43,12 @@ func testRPCArchive(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-func TestPublishedChecksum(t *testing.T) {
-	name := "rpc.tar.gz"
-	sha := fmt.Sprintf("%064x", 123)
-	valid := []byte(sha + "  " + name + "\n")
-	actual, err := publishedChecksum(valid, name)
-	if err != nil || actual != sha {
-		t.Fatalf("sha %q, err %v", actual, err)
-	}
-	for _, invalid := range []string{"", "aabb  " + name, sha + "  " + name + "\n" + sha + "  " + name, "GG" + sha[2:] + "  " + name} {
-		if _, err := publishedChecksum([]byte(invalid), name); err == nil {
-			t.Fatalf("accepted bad checksum %q", invalid)
-		}
-	}
-}
-
 func TestPublishedRPCVerifiedInstall(t *testing.T) {
 	archive := testRPCArchive(t)
 	digest := sha256.Sum256(archive)
 	name := fmt.Sprintf("nodexlm-rpc_%s_%s_%s_cpu.tar.gz", Version, runtime.GOOS, runtime.GOARCH)
-	manifest := []byte(hex.EncodeToString(digest[:]) + "  " + name + "\n")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/SHA256SUMS.txt":
-			w.Write(manifest)
 		case "/" + name:
 			w.Write(archive)
 		default:
@@ -75,7 +57,7 @@ func TestPublishedRPCVerifiedInstall(t *testing.T) {
 	}))
 	defer server.Close()
 	home := t.TempDir()
-	srv, rpc, err := fetchPublishedRPC(context.Background(), home, "cpu", server.URL)
+	srv, rpc, err := installPinnedRPC(context.Background(), home, "cpu", server.URL, hex.EncodeToString(digest[:]), server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,16 +76,12 @@ func TestPublishedRPCVerifiedInstall(t *testing.T) {
 }
 
 func TestPublishedRPCTamperRejected(t *testing.T) {
-	name := fmt.Sprintf("nodexlm-rpc_%s_%s_%s_cpu.tar.gz", Version, runtime.GOOS, runtime.GOARCH)
+	archive := testRPCArchive(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/SHA256SUMS.txt" {
-			fmt.Fprintf(w, "%064x  %s\n", 1, name)
-		} else {
-			w.Write(testRPCArchive(t))
-		}
+		w.Write(archive)
 	}))
 	defer server.Close()
-	if _, _, err := fetchPublishedRPC(context.Background(), t.TempDir(), "cpu", server.URL); err == nil {
+	if _, _, err := installPinnedRPC(context.Background(), t.TempDir(), "cpu", server.URL, fmt.Sprintf("%064x", 1), server.Client()); err == nil {
 		t.Fatal("accepted corrupted runtime")
 	}
 }

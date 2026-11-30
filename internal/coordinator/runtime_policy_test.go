@@ -75,3 +75,27 @@ func TestRPCIdentityChangeFencesSameSource(t *testing.T) {
 		t.Fatal("same-source topology change was not fenced")
 	}
 }
+
+func TestTrellisProvisioningCountsAndroidCandidateBeforeNativeStartup(t *testing.T) {
+	t.Setenv("NODEXLM_EXPERIMENTAL_TRELLIS_ANDROID", "1")
+	s, err := New(adminSecret, joinSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.CloseRPC()
+	s.RequireBuild(strings.Repeat("a", 40), "test")
+	s.nodes["mobile"] = &nodeState{device: protocol.Device{
+		Platform: "android", Architecture: "arm64-v8a", BuildCommit: s.buildCommit,
+		Status: "online", LastSeen: time.Now(),
+		Runtime: protocol.RuntimeCapability{TrellisAndroidCandidate: true},
+	}}
+	if count := s.SetTrellisRPC(true); count != 1 {
+		t.Fatalf("candidate omitted before native startup: %d", count)
+	}
+	if p := s.runtimePolicyLocked("mobile"); p == nil || p.Policy.Engine != "trellis" || p.Policy.RPCPatch != 3 {
+		t.Fatalf("candidate did not receive signed Trellis policy: %+v", p)
+	}
+	if trellisRuntimeMatches(s.nodes["mobile"].device.Runtime) {
+		t.Fatal("provisioning announcement alone admitted native RPC")
+	}
+}

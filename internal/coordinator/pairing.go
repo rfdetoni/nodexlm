@@ -49,6 +49,31 @@ func (s *Server) startPairing(ttl time.Duration) (string, time.Time, error) {
 	return code, p.Offer("").Expires, nil
 }
 
+func (s *Server) PairingInvitation(code string) (string, time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pair.IssueInvitation(code)
+}
+
+func (s *Server) pairingNewInvitation(w http.ResponseWriter, r *http.Request) {
+	if !s.adminOK(w, r) {
+		return
+	}
+	var input struct {
+		Code string `json:"code"`
+	}
+	if !parse(w, r, &input) {
+		return
+	}
+	invite, until, err := s.PairingInvitation(input.Code)
+	if err != nil {
+		fail(w, http.StatusConflict, "could not issue pairing invitation")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, http.StatusOK, map[string]any{"invite": invite, "expires_in_ms": max(int64(0), time.Until(until).Milliseconds())})
+}
+
 func (s *Server) Offers(endpoints []string) []pairing.Offer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,12 +133,17 @@ func (s *Server) pairingEnroll(w http.ResponseWriter, r *http.Request) {
 	if !parse(w, r, &req) {
 		return
 	}
-	if !validDevice(req.Device) {
-		fail(w, 400, "invalid node profile")
+	if len(req.Code) > 128 || !validDevice(req.Device) {
+		fail(w, 400, "invalid pairing request")
 		return
 	}
 	s.mu.Lock()
-	permitted := s.pair.Attempt(pairing.Normalize(req.Code), ip.String())
+	var permitted bool
+	if _, invitation := pairing.InvitationPin(req.Code); invitation {
+		permitted = r.TLS != nil && s.pair.UseInvitation(req.Code)
+	} else {
+		permitted = s.pair.Attempt(pairing.Normalize(req.Code), ip.String())
+	}
 	s.mu.Unlock()
 	if !permitted {
 		fail(w, 401, "invalid, expired, or rate-limited pairing code")

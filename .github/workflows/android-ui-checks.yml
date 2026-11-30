@@ -112,4 +112,4 @@ jobs:
       - name: Compile Android resources, Kotlin UI and unit tests
         if: steps.scope.outputs.full_apk != 'true'
         working-directory: android
-        run: gradle --no-daemon --max-workers=2 :app:processDebugResources :app:compileDebugKotlin :app:testDebugUnitTest
+        run: gradle --no-daemon --max-workers=2 -PnodexRustRpc=false :app:processDebugResources :app:compileDebugKotlin :app:testDebugUnitTest

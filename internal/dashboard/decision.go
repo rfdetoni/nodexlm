@@ -51,10 +51,19 @@ func decisionBackendURL(raw string) (string, error) {
 // Models under ollaya/* never enter the GGML/RPC resident-model manager.
 func (m *Manager) decide(ctx context.Context, model, path string, body []byte, receive func(int, http.Header, io.Reader) error) error {
 	if !strings.HasPrefix(model, ollayaPrefix) {
-		if !m.HasModel(model) {
+		canonical, loaded := m.resolveLoadedModel(model)
+		if !loaded {
 			return &compat.APIError{Status: 404, Message: "Requested decision model is not loaded", Param: "model", Code: "model_not_found"}
 		}
-		return m.withGeneration(ctx, protocol.ChatRequest{Model: model}, func(ctx context.Context, engine *local.Managed, _ protocol.ChatRequest) error {
+		if canonical != model {
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+				return &compat.APIError{Status: 400, Message: "Invalid decision payload", Code: "invalid_json"}
+			}
+			payload["model"], _ = json.Marshal(canonical)
+			body, _ = json.Marshal(payload)
+		}
+		return m.withGeneration(ctx, protocol.ChatRequest{Model: canonical}, func(ctx context.Context, engine *local.Managed, _ protocol.ChatRequest) error {
 			if local.EffectiveBackend(engine.Backend) != local.BackendLlama {
 				return &compat.APIError{Status: 422, Message: "Native decisions require llama.cpp", Param: "model", Code: "unsupported_backend"}
 			}

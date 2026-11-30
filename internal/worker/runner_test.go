@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,4 +132,73 @@ func TestBoundedResultRespectsCoordinatorJSONBodyLimit(t *testing.T) {
 	if generationFailure.Result != "" || len(generationFailure.Error) != 1000 {
 		t.Fatalf("generator error was not preserved and bounded: %+v", generationFailure)
 	}
+}
+
+func TestWorkerUsesOneUploadForManyStreamEvents(t *testing.T) {
+	const admin = "admin-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const join = "join-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	cluster, err := coordinator.New(admin, join)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cluster.CloseRPC()
+	handler := cluster.Handler()
+	var requests atomic.Int64
+	host := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/stream") {
+			requests.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	host.EnableHTTP2 = true
+	host.StartTLS()
+	defer host.Close()
+	pin := sha256.Sum256(host.Certificate().Raw)
+	client, err := netclient.New(host.URL, join, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = client.UsePinnedCertificate(hex.EncodeToString(pin[:])); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var creds protocol.Credential
+	_, err = client.Request(ctx, http.MethodPost, "/v1/nodes/enroll", protocol.Enrollment{Device: protocol.Device{Name: "worker", Platform: "linux", CPUCount: 2, Models: []string{"fixture"}}}, &creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Token, client.NodeID = creds.Token, creds.NodeID
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		delta := strings.Repeat("x", 12000)
+		for i := range 100 {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"token-%03d-%s\"}}]}\n\n", i, delta)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer backend.Close()
+	engine, err := local.New(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := Runner{Client: client, Engine: engine, Model: "fixture"}
+	exited := make(chan error, 1)
+	go func() { exited <- runner.Run(ctx) }()
+	defer func() { cancel(); <-exited }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host.URL+"/v1/chat/completions", strings.NewReader(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}],"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+admin)
+	resp, err := host.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != 200 || requests.Load() != 1 || len(raw) < 1<<20 || !bytes.Contains(raw, []byte("token-099-")) || bytes.Count(raw, []byte("token-")) != 100 || !strings.HasSuffix(string(raw), "data: [DONE]\n\n") {
+		t.Fatalf("stream status=%d requests=%d body=%d err=%v", resp.StatusCode, requests.Load(), len(raw), err)
+	}
+
 }

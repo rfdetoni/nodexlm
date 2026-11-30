@@ -2,12 +2,9 @@ package dashboard
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
+	"math"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,12 +20,13 @@ type TuneCandidate struct {
 }
 
 type TuneReport struct {
-	Fingerprint    string          `json:"fingerprint"`
-	Runtime        string          `json:"runtime,omitempty"`
-	PlacementFixed bool            `json:"placement_fixed,omitempty"`
-	MeasuredAt     time.Time       `json:"measured_at"`
-	Candidates     []TuneCandidate `json:"candidates"`
-	Recommended    *Settings       `json:"recommended,omitempty"`
+	Fingerprint     string          `json:"fingerprint"`
+	Runtime         string          `json:"runtime,omitempty"`
+	PlacementFixed  bool            `json:"placement_fixed,omitempty"`
+	BudgetExhausted bool            `json:"budget_exhausted,omitempty"`
+	MeasuredAt      time.Time       `json:"measured_at"`
+	Candidates      []TuneCandidate `json:"candidates"`
+	Recommended     *Settings       `json:"recommended,omitempty"`
 }
 
 func tuneCandidates(s Settings, physical int, slowRPC bool, link ...string) []TuneCandidate {
@@ -195,37 +193,43 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 	if node == "cluster" {
 		fixed = &benchmarkPlacement{}
 	}
-	measure := func(row TuneCandidate) {
+	tuneCtx, stopBudget := context.WithTimeout(ctx, 20*time.Minute)
+	defer stopBudget()
+	measure := func(row TuneCandidate, medianCeiling float64) {
 		if fixed != nil && row.Name != "baseline" && !report.PlacementFixed {
 			row.Error = "baseline did not establish explicit native cluster placement"
 			report.Candidates = append(report.Candidates, row)
 			return
 		}
 		if fixed != nil && fixed.ready && row.Name != "baseline" {
-			if err := fixed.waitForRPCIdle(ctx, provider); err != nil {
+			if err := fixed.waitForRPCIdle(tuneCtx, provider); err != nil {
 				row.Error = err.Error()
 				report.Candidates = append(report.Candidates, row)
 				return
 			}
 		}
 		benchmarkPhase(ctx, "tune_candidate", row.Name)
-		sample, err := m.measureInference(ctx, row.Settings, model, node, false, provider, fixed)
+		sample, err := m.measureInferenceDuration(tuneCtx, row.Settings, model, node, false, provider, 0, medianCeiling, fixed)
 		if err != nil {
 			row.Error = err.Error()
 		} else {
 			row.Sample = &sample
+			if medianCeiling > 0 && sample.Runs < 3 {
+				row.Error = "two runs exceeded the latency threshold"
+			}
 		}
 		report.Candidates = append(report.Candidates, row)
 	}
 	if ctx.Err() != nil {
 		return report, ctx.Err()
 	}
-	measure(TuneCandidate{Name: "baseline", Settings: s})
+	measure(TuneCandidate{Name: "baseline", Settings: s}, math.Inf(1))
 	first := report.Candidates[0].Sample
 	if first == nil {
-		// A failed baseline cannot establish a comparable workload. Do not
-		// reload the same incompatible model for every candidate.
-		return report, ctx.Err()
+		if err := tuneCtx.Err(); err != nil {
+			return report, err
+		}
+		return report, errors.New(report.Candidates[0].Error)
 	}
 	report.PlacementFixed = fixed != nil && fixed.ready && first != nil && len(fixed.devices.Devices) > 0
 	slowRPC := node != "" && first != nil && m.slowBenchmarkRPC(first.BenchmarkTopology)
@@ -253,8 +257,15 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		measure(row)
+		if tuneCtx.Err() != nil {
+			break
+		}
+		measure(row, first.ElapsedMilliseconds*0.95)
 	}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	report.BudgetExhausted = errors.Is(tuneCtx.Err(), context.DeadlineExceeded)
 	// Optimize actual latency, including prefill, on identical workloads.
 	// These measurements do not describe an experimental GPU Host.
 	// Keep the report, but never recommend CPU tuning for a GPU placement.
@@ -267,16 +278,7 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 	if fingerprint != m.benchmarkSignature(m.settings, model) {
 		return report, errors.New("settings changed during autotuning")
 	}
-	raw, err := json.Marshal(report)
-	if err != nil {
-		return report, err
-	}
-	filename := "autotune.json"
-	if node != "" {
-		// Hash the target instead of using an untrusted node ID as a path.
-		filename = fmt.Sprintf("autotune-%x.json", sha256.Sum256([]byte(node)))
-	}
-	return report, writePrivate(filepath.Join(m.dir, filename), raw)
+	return report, nil
 }
 
 func recommendLatencySettings(rows []TuneCandidate) *Settings {
@@ -291,7 +293,7 @@ func recommendLatencySettings(rows []TuneCandidate) *Settings {
 	var result *Settings
 	for _, row := range rows[1:] {
 		sample := row.Sample
-		if sample == nil || sample.Suspect || sample.RateBasis != baseline.RateBasis ||
+		if row.Error != "" || sample == nil || sample.Suspect || sample.RateBasis != baseline.RateBasis ||
 			sample.BenchmarkTopology != baseline.BenchmarkTopology || sample.Tokens != baseline.Tokens ||
 			sample.PromptTokens != baseline.PromptTokens || sample.ElapsedMilliseconds <= 0 || sample.ElapsedMilliseconds >= best ||
 			sample.TokensPerSecond < baseline.TokensPerSecond*0.9 ||

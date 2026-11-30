@@ -3,12 +3,14 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
 func request(h http.Handler, method, path, key, body string) *httptest.ResponseRecorder {
@@ -151,30 +153,43 @@ func TestInvalidNativeResponseCannotPanicOrSucceed(t *testing.T) {
 	}
 }
 
-func TestConfiguredInferenceTimeoutReachesNativeForward(t *testing.T) {
-	var remaining time.Duration
-	h := &Handler{
-		Timeout: func(model string) time.Duration {
-			if model != "m" {
-				t.Fatalf("wrong timeout model %q", model)
-			}
-			return 20 * time.Minute
-		},
-		Forward: func(ctx context.Context, _, _ string, _ []byte, receive func(int, http.Header, io.Reader) error) error {
-			deadline, ok := ctx.Deadline()
-			if !ok {
-				t.Fatal("native forward has no deadline")
-			}
-			remaining = time.Until(deadline)
-			return receive(http.StatusOK, http.Header{}, strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
-		},
-	}
+func TestInferenceDoesNotImposeDeadline(t *testing.T) {
+	h := &Handler{Forward: func(ctx context.Context, _, _ string, _ []byte, receive func(int, http.Header, io.Reader) error) error {
+		if _, ok := ctx.Deadline(); ok {
+			t.Fatal("unexpected inference deadline")
+		}
+		return receive(http.StatusOK, http.Header{}, strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}}
 	w := request(h, http.MethodPost, "/v1/chat/completions", "a",
 		`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("response: %d %s", w.Code, w.Body.String())
 	}
-	if remaining < 19*time.Minute || remaining > 20*time.Minute {
-		t.Fatalf("configured timeout not passed through: %v", remaining)
+}
+
+func TestTypedInferenceFailureAfterPartialToolCall(t *testing.T) {
+	h := &Handler{Forward: func(_ context.Context, _, _ string, _ []byte, receive func(int, http.Header, io.Reader) error) error {
+		header := http.Header{"Content-Type": {"text/event-stream"}}
+		err := receive(200, header, strings.NewReader("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]}}]}\n\n"))
+		return errors.Join(err, protocol.ErrNativeStalled)
+	}}
+	w := request(h, http.MethodPost, "/v1/chat/completions", "a",
+		`{"model":"m","messages":[{"role":"user","content":"hello"}],"stream":true}`)
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, `"tool_calls"`) ||
+		!strings.Contains(body, `"code":"native_stalled"`) || strings.Contains(body, "[DONE]") {
+		t.Fatalf("incorrect truncated tool stream: %d %s", w.Code, body)
+	}
+}
+
+func TestTypedInferenceFailureBeforeFirstEvent(t *testing.T) {
+	h := &Handler{Forward: func(_ context.Context, _, _ string, _ []byte, receive func(int, http.Header, io.Reader) error) error {
+		err := receive(200, http.Header{"Content-Type": {"text/event-stream"}}, strings.NewReader(""))
+		return errors.Join(err, protocol.ErrGuestLost)
+	}}
+	w := request(h, http.MethodPost, "/v1/chat/completions", "a",
+		`{"model":"m","messages":[{"role":"user","content":"hello"}],"stream":true}`)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), `"code":"guest_lost"`) {
+		t.Fatalf("incorrect pre-stream failure: %d %s", w.Code, w.Body.String())
 	}
 }

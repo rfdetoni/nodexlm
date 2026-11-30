@@ -17,7 +17,7 @@ O app é experimental; build aprovado não comprova execução ou desempenho em 
 4. Em **Backend de processamento**, escolha o modo apropriado e pressione **Ativar Guest RPC (sem GGUF local)**.
 5. Na notificação do Android, verifique se o Guest permanece ativo. Para interromper, use **Parar Guest RPC**.
 
-O servidor GGML RPC é iniciado em um processo Android isolado e usa um **socket Unix no diretório privado do aplicativo**. O serviço acessa esse socket por `LocalSocket` e recebe chamadas do Host por túneis HTTPS autenticados. O GGUF permanece no Host, e o Android recebe buffers, tensores e grafos.
+O servidor GGML RPC é iniciado em um processo Android isolado e usa um **socket Unix no diretório privado do aplicativo**. O transporte Rust conecta esse socket aos túneis HTTPS autenticados do Host. O GGUF permanece no Host, e o Android recebe buffers, tensores e grafos.
 
 ## Modos
 

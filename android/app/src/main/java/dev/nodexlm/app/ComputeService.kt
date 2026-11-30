@@ -25,6 +25,7 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.math.min
 
@@ -36,9 +37,11 @@ class ComputeService : Service() {
     // into the UI process merely to cancel a nonexistent inference.
     private val nativeTouched = AtomicBoolean(false)
     private val liteTouched = AtomicBoolean(false)
+    private val activeUpload = AtomicReference<HttpURLConnection?>(null)
     private fun cancelInference() {
         if (liteTouched.get()) runCatching { LiteRTWorkerRuntime.cancel() }
         if (nativeTouched.get()) runCatching { NativeEntry.cancel() }
+        activeUpload.getAndSet(null)?.disconnect()
     }
     // This is an explicitly user-started foreground worker. Keep CPU/network
     // polling running through screen-off Doze, but never outside worker lifetime.
@@ -229,7 +232,21 @@ class ComputeService : Service() {
                         val messages=input.getJSONArray("messages")
                         val roles=Array(messages.length()) { idx -> messages.getJSONObject(idx).getString("role") }
                         val contents=Array(messages.length()) { idx -> messages.getJSONObject(idx).getString("content") }
-                        val monitorDone=java.util.concurrent.atomic.AtomicBoolean(false)
+                        val streaming = input.optBoolean("stream", false)
+                        val upload = if (streaming) {
+                            connection(coordinator + "/v1/nodes/jobs/$jid/stream", token, id, "POST").apply {
+                                doOutput = true
+                                setRequestProperty("Content-Type", "application/x-ndjson")
+                                setChunkedStreamingMode(0)
+                            }.also { activeUpload.set(it) }
+                        } else null
+                        val output = lazy { checkNotNull(upload).outputStream }
+                        fun sendFrame(frame: String) {
+                            check(running.get() && activeUpload.get() === upload) { "Stream upload cancelled" }
+                            output.value.write((frame + "\n").toByteArray(Charsets.UTF_8))
+                            output.value.flush()
+                        }
+                        val monitorDone=AtomicBoolean(false)
                         val monitor=thread(name="nodexlm-generation-lease",isDaemon=true){
                             val deadline=android.os.SystemClock.elapsedRealtime()+180_000L
                             while(!monitorDone.get()&&running.get()){
@@ -244,7 +261,6 @@ class ComputeService : Service() {
                         val decoder=Charsets.UTF_8.newDecoder()
                         var undecoded=ByteArray(0)
                         var lastChunk=0L
-                        val streaming=input.optBoolean("stream",false)
                         fun flushChunk(force:Boolean=false){
                             if(pending.size()==0)return
                             val now=android.os.SystemClock.elapsedRealtime()
@@ -258,7 +274,8 @@ class ComputeService : Service() {
                             if(text.isNotEmpty()){
                                 val data=JSONObject().put("id",jid).put("object","chat.completion.chunk").put("model",input.getString("model"))
                                     .put("choices",JSONArray().put(JSONObject().put("index",0).put("delta",JSONObject().put("content",text))))
-                                request(coordinator+"/v1/nodes/chunks/$jid",token,id,JSONObject().put("data",data));lastChunk=now
+                                sendFrame(data.toString())
+                                lastChunk = now
                             }
                         }
                         val stopValue=input.opt("stop")
@@ -273,14 +290,26 @@ class ComputeService : Service() {
                             } else {
                                 answer=String(NativeEntry.generate(roles,contents,maxTokens,input.optDouble("temperature",0.7).toFloat(),input.optDouble("top_p",1.0).toFloat(),stops,sink),Charsets.UTF_8)
                             }
-                            if(streaming){flushChunk(true);require(undecoded.isEmpty()){ "Incomplete UTF-8 output" }}
-                        }finally{monitorDone.set(true);monitor.interrupt();monitor.join(1000)}
-                        if(answer.startsWith("NODEXLM_ERROR:")){failure=answer;answer=""}
+                            if (answer.startsWith("NODEXLM_ERROR:")) error(answer)
+                            if (upload != null) {
+                                flushChunk(true)
+                                require(undecoded.isEmpty()) { "Incomplete UTF-8 output" }
+                                sendFrame("[DONE]")
+                                output.value.close()
+                                check(upload.responseCode == 204) { "Stream upload rejected: HTTP ${upload.responseCode}" }
+                                answer = ""
+                            }
+                        } finally {
+                            monitorDone.set(true)
+                            monitor.interrupt()
+                            if (upload != null && activeUpload.compareAndSet(upload, null)) upload.disconnect()
+                            monitor.join(1000)
+                        }
                         }
                     }catch(e:Exception){failure=e.message?:"inference error"}
                     finally {if(wake.isHeld)wake.release()}
                     lastInference=android.os.SystemClock.elapsedRealtime()
-                    val result=JSONObject().put("result",answer).put("error",failure.take(1000))
+                    val result=JSONObject().put("result", if (failure.isEmpty()) answer else "").put("error",failure.take(1000))
                     request(coordinator+"/v1/nodes/result/$jid",token,id,result)
                     RuntimeLogs.append(this, RuntimeRole.GUEST,
                         if (failure.isEmpty()) RuntimeLevel.INFO else RuntimeLevel.WARN,
@@ -310,7 +339,7 @@ class ComputeService : Service() {
         }
     }
 
-    private fun request(url:String,token:String,node:String,body:JSONObject?,method:String="POST"):JSONObject {
+    private fun connection(url: String, token: String, node: String, method: String): HttpURLConnection {
         val c=(URL(url).openConnection() as HttpURLConnection)
         if(c is HttpsURLConnection) {
             PinnedHostTls.configure(c, this)
@@ -318,10 +347,16 @@ class ComputeService : Service() {
         c.requestMethod=method
         c.connectTimeout=7_000
         c.readTimeout=35_000
-        c.doOutput=body!=null
-        c.setRequestProperty("Content-Type","application/json")
+        c.instanceFollowRedirects = false
         c.setRequestProperty("Authorization","Bearer $token")
         if(node.isNotEmpty())c.setRequestProperty("X-Nodex-Node",node)
+        return c
+    }
+
+    private fun request(url:String,token:String,node:String,body:JSONObject?,method:String="POST"):JSONObject {
+        val c = connection(url, token, node, method)
+        c.doOutput = body != null
+        c.setRequestProperty("Content-Type", "application/json")
         return try {
             if(body!=null)c.outputStream.use {out ->out.write(body.toString().toByteArray(Charsets.UTF_8))}
             if(c.responseCode==204) JSONObject()

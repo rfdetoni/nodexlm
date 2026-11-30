@@ -176,3 +176,22 @@ func TestTrustedFingerprintRejectsSubstitution(t *testing.T) {
 		t.Fatal("substituted TLS identity accepted")
 	}
 }
+
+func TestIPv6LANOriginIsExplicitAndLocal(t *testing.T) {
+	got, err := LANOrigin("https://[::1]:8443/")
+	if err != nil || got != "https://[::1]:8443" {
+		t.Fatalf("invalid IPv6 origin: %q %v", got, err)
+	}
+	for _, endpoint := range []string{
+		"https://[2001:4860:4860::8888]:8443",
+		"https://[fe80::1%25eth0]:8443",
+		"https://[::1]:0",
+		"https://[::1]:8443/path",
+		"https://[::1]:8443/?",
+		"https://someone@[::1]:8443",
+	} {
+		if _, err := LANOrigin(endpoint); err == nil {
+			t.Fatalf("unsafe or unsupported origin was accepted: %s", endpoint)
+		}
+	}
+}

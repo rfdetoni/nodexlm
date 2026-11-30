@@ -3,6 +3,7 @@
 package local
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -52,30 +53,43 @@ const (
 
 // ggufReader bounds seeks and input lengths to the actual file size.
 type ggufReader struct {
-	r    *io.SectionReader
-	size int64
+	file    *io.SectionReader
+	r       *bufio.Reader
+	size    int64
+	scratch [8]byte
 }
 
 func (g *ggufReader) uint32() (uint32, error) {
-	var b [4]byte
-	_, err := io.ReadFull(g.r, b[:])
-	return binary.LittleEndian.Uint32(b[:]), err
+	b := g.scratch[:4]
+	_, err := io.ReadFull(g.r, b)
+	return binary.LittleEndian.Uint32(b), err
 }
 func (g *ggufReader) uint64() (uint64, error) {
-	var b [8]byte
-	_, err := io.ReadFull(g.r, b[:])
-	return binary.LittleEndian.Uint64(b[:]), err
+	b := g.scratch[:8]
+	_, err := io.ReadFull(g.r, b)
+	return binary.LittleEndian.Uint64(b), err
+}
+func (g *ggufReader) position() int64 {
+	pos, _ := g.file.Seek(0, io.SeekCurrent)
+	return pos - int64(g.r.Buffered())
+}
+func (g *ggufReader) seek(pos int64) error {
+	_, err := g.file.Seek(pos, io.SeekStart)
+	if err == nil {
+		g.r.Reset(g.file)
+	}
+	return err
 }
 func (g *ggufReader) skip(n uint64) error {
-	pos, err := g.r.Seek(0, io.SeekCurrent)
-	if err != nil {
+	if n <= uint64(g.r.Buffered()) {
+		_, err := g.r.Discard(int(n))
 		return err
 	}
+	pos := g.position()
 	if n > uint64(g.size-pos) {
 		return io.ErrUnexpectedEOF
 	}
-	_, err = g.r.Seek(int64(n), io.SeekCurrent)
-	return err
+	return g.seek(pos + int64(n))
 }
 func (g *ggufReader) str(limit uint64) (string, error) {
 	n, err := g.uint64()
@@ -224,7 +238,8 @@ func inspectGGUF(path string, validate func(uint32, string) error) (GGUFInfo, er
 	if err != nil {
 		return GGUFInfo{}, err
 	}
-	g := ggufReader{r: io.NewSectionReader(f, 0, stat.Size()), size: stat.Size()}
+	section := io.NewSectionReader(f, 0, stat.Size())
+	g := ggufReader{file: section, r: bufio.NewReaderSize(section, 32<<10), size: stat.Size()}
 	var magic [4]byte
 	if _, err = io.ReadFull(g.r, magic[:]); err != nil {
 		return GGUFInfo{}, err
@@ -297,14 +312,11 @@ func inspectGGUF(path string, validate func(uint32, string) error) (GGUFInfo, er
 	result.HeadCount = values[result.Architecture+".attention.head_count"]
 	result.KVHeadCount = values[result.Architecture+".attention.head_count_kv"]
 	if validate != nil {
-		pos, err := g.r.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return GGUFInfo{}, err
-		}
+		pos := g.position()
 		if err := g.validateTensorTypes(tensorCount, validate); err != nil {
 			return GGUFInfo{}, err
 		}
-		if _, err := g.r.Seek(pos, io.SeekStart); err != nil {
+		if err := g.seek(pos); err != nil {
 			return GGUFInfo{}, err
 		}
 	}
@@ -471,8 +483,8 @@ func (g *ggufReader) tensorBytes(count uint64, blocks uint32) ([]uint64, uint64)
 			other += weight
 		}
 	}
-	pos, err := g.r.Seek(0, io.SeekCurrent)
-	if err != nil || maxEnd > uint64(g.size-pos) || total > uint64(g.size-pos) {
+	pos := g.position()
+	if maxEnd > uint64(g.size-pos) || total > uint64(g.size-pos) {
 		return nil, 0
 	}
 	for _, size := range layers {

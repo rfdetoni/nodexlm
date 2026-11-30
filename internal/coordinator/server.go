@@ -33,7 +33,8 @@ const (
 	maxBody        = 1 << 20
 	leaseWait      = 20 * time.Second
 	heartbeatGrace = 65 * time.Second
-	jobDeadline    = 4 * time.Minute
+	queuedJobTTL   = 4 * time.Minute
+	legacyJobTTL   = 4 * time.Minute
 )
 
 type nodeState struct {
@@ -122,6 +123,18 @@ func (s *Server) updateDirective(commit string) protocol.UpdateDirective {
 	return protocol.UpdateDirective{RequiredBuildCommit: s.buildCommit, RequiredVersion: s.buildVersion, UpdateRequired: s.buildCommit != "" && commit != s.buildCommit}
 }
 
+// Readiness refers to the control plane. An unloaded model is a valid Host state.
+func (s *Server) readiness(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	ready := !s.draining && !s.fenced
+	s.mu.Unlock()
+	if !ready {
+		respond(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	respond(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
 // Handler includes administrative endpoints and must only be exposed on localhost.
 func (s *Server) Handler() http.Handler { return s.handler(true) }
 
@@ -134,10 +147,14 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	if administrative {
+		mux.HandleFunc("GET /readyz", s.readiness)
+	}
 	mux.HandleFunc("POST /v1/nodes/enroll", s.enroll)
 	mux.HandleFunc("GET /v1/pairing/offer", s.pairingOffer)
 	if administrative {
 		mux.HandleFunc("POST /v1/pairing/start", s.pairingStart)
+		mux.HandleFunc("POST /v1/pairing/invitation", s.pairingNewInvitation)
 	}
 	mux.HandleFunc("POST /v1/pairing/enroll", s.pairingEnroll)
 	mux.HandleFunc("POST /v1/nodes/heartbeat", s.heartbeat)
@@ -150,7 +167,8 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("CONNECT /v1/nodes/rpc/tunnel", s.rpcTunnel)
 	mux.HandleFunc("POST /v1/nodes/result/{id}", s.result)
 	mux.HandleFunc("GET /v1/nodes/jobs/{id}", s.nodeJob)
-	mux.HandleFunc("POST /v1/nodes/chunks/{id}", s.streamChunk)
+	mux.HandleFunc("POST /v1/nodes/jobs/{id}/renew", s.nodeJob)
+	mux.HandleFunc(jobStreamPattern, s.uploadJobStream)
 	if administrative {
 		mux.HandleFunc("GET /v1/nodes", s.listNodes)
 		mux.HandleFunc("GET /metrics", s.Metrics)
@@ -172,7 +190,9 @@ func (s *Server) handler(administrative bool) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != "GET" {
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			if _, pattern := mux.Handler(r); pattern != jobStreamPattern {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			}
 		}
 		mux.ServeHTTP(w, r)
 	}))
@@ -273,7 +293,7 @@ func validDevice(d protocol.Device) bool {
 		}
 	}
 	for _, gpu := range d.GPUs {
-		if len(gpu.DeviceID) > 128 || len(gpu.Name) > 128 || len(gpu.Vendor) > 80 ||
+		if len(gpu.DeviceID) > 128 || len(gpu.Name) > 128 || len(gpu.Vendor) > 80 || len(gpu.DriverVersion) > 128 ||
 			(gpu.MemoryType != "" && gpu.MemoryType != "shared" && gpu.MemoryType != "dedicated" && gpu.MemoryType != "unknown") ||
 			gpu.VRAMBytes > 1<<50 || gpu.FreeVRAMBytes > gpu.VRAMBytes ||
 			!validUsage(gpu.UsagePercent) || (gpu.VRAMUsedBytes != nil && *gpu.VRAMUsedBytes > gpu.VRAMBytes) {
@@ -406,7 +426,7 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, gpu := range req.GPUs {
-		if len(gpu.Name) > 128 || len(gpu.Vendor) > 80 ||
+		if len(gpu.Name) > 128 || len(gpu.Vendor) > 80 || len(gpu.DriverVersion) > 128 ||
 			(gpu.MemoryType != "" && gpu.MemoryType != "shared" && gpu.MemoryType != "dedicated" && gpu.MemoryType != "unknown") ||
 			gpu.VRAMBytes > 1<<50 || gpu.FreeVRAMBytes > gpu.VRAMBytes ||
 			!validUsage(gpu.UsagePercent) || (gpu.VRAMUsedBytes != nil && *gpu.VRAMUsedBytes > gpu.VRAMBytes) {
@@ -497,6 +517,9 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 					n.device.GPUs = append([]protocol.GPUDevice(nil), req.GPUs...)
 				}
 			}
+			if req.Runtime.TrellisAndroidCandidate && n.device.Platform == "android" {
+				n.device.Runtime.TrellisAndroidCandidate = true
+			}
 			if req.Runtime.Engine != "" {
 				if rpcIdentityChanged(n.device.Runtime, req.Runtime) {
 					s.rpcHub.Remove(id)
@@ -537,6 +560,12 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 				j.Status = "running"
 				j.NodeID = id
 				j.Started = &now
+				ttl := legacyJobTTL
+				if req.RenewableJobLease {
+					ttl = renewableJobTTL
+					j.RenewalSeconds = int(ttl / time.Second)
+				}
+				s.events[jid].leaseUntil = now.Add(ttl)
 				n.active = jid
 				n.device.Busy = true
 				result := *j
@@ -585,6 +614,7 @@ func (s *Server) result(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j := s.jobs[jid]
+	s.expireJobLeaseLocked(j, time.Now())
 	n := s.nodes[id]
 	if j == nil || j.NodeID != id || n == nil || (j.Status != "running" && j.Status != "cancelled") || n.active != jid {
 		fail(w, 409, "job is not leased to node")
@@ -594,6 +624,10 @@ func (s *Server) result(w http.ResponseWriter, r *http.Request) {
 		n.active = ""
 		n.device.Busy = false
 		respond(w, 200, map[string]string{"status": "cancelled"})
+		return
+	}
+	if events := s.events[jid]; j.Request.Stream && out.Error == "" && (events == nil || !events.uploadComplete) {
+		fail(w, 409, "stream upload must finish before successful result")
 		return
 	}
 	if j.Kind == "decision" && out.Error == "" && (!json.Valid([]byte(out.Result)) || out.Result == "") {
@@ -632,32 +666,7 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	if !s.adminOK(w, r) {
 		return
 	}
-	ready := s.rpcHub.ReadyNodes()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]protocol.Device, 0, len(s.nodes))
-	now := time.Now()
-	for _, n := range s.nodes {
-		d := n.device
-		if now.Sub(d.LastSeen) > heartbeatGrace {
-			d.Status = "offline"
-		}
-		if d.Status != "offline" && s.updateDirective(d.BuildCommit).UpdateRequired {
-			d.Status = "updating"
-			d.UnavailableReason = "build_mismatch"
-		}
-		_, d.Runtime.RPCReady = ready[d.ID]
-		if d.Status == "online" {
-			if reason := n.admission.Reason(d); reason != "" {
-				d.UnavailableReason = reason
-				d.Runtime.RPCReady = false
-			}
-		}
-		d.Runtime.RPCReady = d.Runtime.RPCReady && d.Status == "online"
-		out = append(out, d)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	respond(w, 200, out)
+	respond(w, 200, s.DevicesSnapshot())
 }
 
 func validateChat(req protocol.ChatRequest) string { return protocol.ValidateChat(req) }
@@ -705,6 +714,10 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	if reason := validateChat(req); reason != "" {
 		fail(w, 400, reason)
+		return
+	}
+	if req.Stream {
+		fail(w, 400, "streaming jobs require chat completions")
 		return
 	}
 	j, err := s.queueJob(req)
@@ -764,21 +777,13 @@ func (s *Server) Cleanup(ctx context.Context) {
 			s.mu.Lock()
 			now := time.Now()
 			for _, j := range s.jobs {
-				if (j.Status == "running" || j.Status == "cancelled") && j.Started != nil && now.Sub(*j.Started) > jobDeadline {
-					j.Status = "failed"
-					j.Error = "execution lease expired"
-					j.Completed = &now
-					if n := s.nodes[j.NodeID]; n != nil && n.active == j.ID {
-						n.active = ""
-						n.device.Busy = false
-					}
-				}
-				if j.Status == "queued" && now.Sub(j.Created) > jobDeadline {
+				s.expireJobLeaseLocked(j, now)
+				if j.Status == "queued" && now.Sub(j.Created) > queuedJobTTL {
 					j.Status = "failed"
 					j.Error = "no compatible node available"
 					j.Completed = &now
+					s.notifyLocked(j.ID)
 				}
-				s.notifyLocked(j.ID)
 				if (j.Status == "completed" || j.Status == "failed" || j.Status == "cancelled") && j.Completed != nil && now.Sub(*j.Completed) > time.Hour {
 					delete(s.jobs, j.ID)
 					delete(s.events, j.ID)
@@ -798,7 +803,6 @@ func (s *Server) Cleanup(ctx context.Context) {
 
 // RPCEndpoints returns the loopback-only RPC endpoints whose Guests have
 // active authenticated connections. Each endpoint represents one remote node.
-func (s *Server) RPCEndpoints() []string                   { return s.rpcHub.Endpoints() }
 func (s *Server) RPCNodes() map[string]string              { return s.rpcHub.ReadyNodes() }
 func (s *Server) RPCIdleNodes() map[string]string          { return s.rpcHub.IdleNodes() }
 func (s *Server) RPCStats() map[string]rpcmesh.TunnelStats { return s.rpcHub.Stats() }
@@ -976,6 +980,7 @@ func (s *Server) DevicesSnapshot() []protocol.Device {
 		d.Runtime.RPCReady = d.Runtime.RPCReady && d.Status == "online"
 		out = append(out, d)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

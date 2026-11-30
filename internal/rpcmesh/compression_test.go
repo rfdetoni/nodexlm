@@ -157,3 +157,63 @@ func TestCompressionSamplesAfterIncompressibleFrames(t *testing.T) {
 		t.Fatalf("expected nine raw frames and one compressed sample, got %d bytes", wire)
 	}
 }
+
+type frameRecordingConn struct {
+	net.Conn
+	data   bytes.Buffer
+	writes int
+}
+
+func (c *frameRecordingConn) Write(p []byte) (int, error) {
+	c.writes++
+	return c.data.Write(p)
+}
+
+func TestFramedRPCWritesHeaderAndPayloadTogether(t *testing.T) {
+	conn := &frameRecordingConn{}
+	sender := &framedConn{Conn: conn}
+	input := bytes.Repeat([]byte{7}, 2*maxRPCFrame+1)
+	if n, err := sender.Write(input); err != nil || n != len(input) {
+		t.Fatalf("write: %d %v", n, err)
+	}
+	if conn.writes != 3 {
+		t.Fatalf("expected one write per frame, got %d", conn.writes)
+	}
+	receiver := &framedConn{Conn: &frameInputConn{reader: bytes.NewReader(conn.data.Bytes())}}
+	output := make([]byte, len(input))
+	if _, err := io.ReadFull(receiver, output); err != nil || !bytes.Equal(input, output) {
+		t.Fatalf("frame roundtrip failed: %v", err)
+	}
+}
+
+type frameInputConn struct {
+	net.Conn
+	reader *bytes.Reader
+}
+
+func (c *frameInputConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func FuzzFramedRPCRead(f *testing.F) {
+	f.Add([]byte{0, 0, 0, 1, 0, 0, 0, 1, 42})
+	f.Add([]byte{0, 1, 0, 1, 0, 0, 0, 1})
+	f.Add([]byte{0, 0, 0, 128, 0, 0, 0, 3, 255, 255, 255})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 2*(maxRPCFrame+8) {
+			return
+		}
+		conn := &framedConn{Conn: &frameInputConn{reader: bytes.NewReader(data)}}
+		out := make([]byte, maxRPCFrame)
+		for range 2 {
+			n, err := conn.Read(out)
+			if n < 0 || n > len(out) {
+				t.Fatalf("invalid read count: %d", n)
+			}
+			if err != nil {
+				return
+			}
+			if n == 0 {
+				t.Fatal("read made no progress")
+			}
+		}
+	})
+}

@@ -57,3 +57,20 @@ func TestStreamRequiresDone(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamValidatesEveryEventAndPreservesMultiline(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":\ndata: []}\n\ndata: {}\n\ndata: broken\n\ndata: [DONE]\n\n")
+	}))
+	defer s.Close()
+	engine, _ := New(s.URL)
+	var frames [][]byte
+	err := engine.GenerateStream(context.Background(), protocol.ChatRequest{}, func(frame []byte) error {
+		frames = append(frames, frame)
+		return nil
+	})
+	if err == nil || len(frames) != 2 || string(frames[0]) != "data: {\"choices\":[]}\n\n" || string(frames[1]) != "data: {}\n\n" {
+		t.Fatalf("unexpected stream frames %q, err %v", frames, err)
+	}
+}

@@ -38,8 +38,14 @@ internal class PairingClient(private val context: Context) {
     }
 
     fun join(inputCode: String, inputEndpoint: String, name: String, modelName: String): String {
-        val code = inputCode.uppercase().replace("-", "").replace(" ", "").trim()
-        require(code.length == 8 && code.all { ALPHABET.contains(it) }) { "Enter an 8-character alphanumeric host code" }
+        val rawCode = inputCode.trim()
+        val invitationPin = pairingInvitationPin(rawCode)
+        val code = if (invitationPin != null) rawCode else rawCode.uppercase().replace("-", "").replace(" ", "")
+        if (invitationPin != null) {
+            require(inputEndpoint.isNotBlank()) { "An invitation requires the Host HTTPS address" }
+        } else {
+            require(code.length == 8 && code.all { ALPHABET.contains(it) }) { "Enter a Host pairing code or invitation" }
+        }
         val endpoints = if (inputEndpoint.isBlank()) discover() else listOf(inputEndpoint.trimEnd('/'))
         if (endpoints.isEmpty()) error("No host found; ensure both devices are on the same Wi-Fi or enter the host's HTTPS URL")
         // An explicitly imported or previously enrolled certificate remains an
@@ -55,7 +61,8 @@ internal class PairingClient(private val context: Context) {
             var stage = "URL validation"
             try {
                 val remote = URL(endpoint)
-                if (remote.protocol != "https" || remote.userInfo != null || remote.query != null || remote.ref != null) continue
+                if (remote.protocol != "https" || remote.userInfo != null || remote.query != null || remote.ref != null ||
+                    remote.path.isNotEmpty() || remote.port !in 1..65535) continue
                 stage = "TLS handshake"
                 val certDER = fetchCertificate(remote)
                 stage = "Host certificate identity"
@@ -63,6 +70,13 @@ internal class PairingClient(private val context: Context) {
                     val reason = context.getString(R.string.pair_host_certificate_changed)
                     failures.add(reason)
                     Log.w("NodexLM-Pairing", reason)
+                    continue
+                }
+                if (invitationPin != null) {
+                    val actual = MessageDigest.getInstance("SHA-256").digest(certDER)
+                    if (MessageDigest.isEqual(actual, hexToBytes(invitationPin))) {
+                        matches.add(Pair(endpoint, certDER))
+                    }
                     continue
                 }
                 stage = "pairing offer"
@@ -201,7 +215,8 @@ internal class PairingClient(private val context: Context) {
         val tls = SSLContext.getInstance("TLS")
         tls.init(null, arrayOf<TrustManager>(untrusted), SecureRandom())
         val address = InetAddress.getByName(url.host)
-        require(address.isSiteLocalAddress || address.isLoopbackAddress) { "Pairing requires a private LAN address" }
+        val ula = address is java.net.Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc
+        require(address.isSiteLocalAddress || address.isLoopbackAddress || ula) { "Pairing requires a private LAN address" }
         val raw = java.net.Socket()
         raw.connect(java.net.InetSocketAddress(address, if (url.port > 0) url.port else 443), 5000)
         val socket = try {
@@ -212,6 +227,7 @@ internal class PairingClient(private val context: Context) {
         }
         return socket.use { s ->
             s.soTimeout = 6000
+            s.enabledProtocols = arrayOf("TLSv1.3")
             s.startHandshake()
             (s.session.peerCertificates.first() as X509Certificate).encoded
         }
@@ -219,6 +235,7 @@ internal class PairingClient(private val context: Context) {
 
     private fun openPinnedConnection(url: String, certDER: ByteArray): HttpsURLConnection =
         (URL(url).openConnection() as HttpsURLConnection).apply {
+            instanceFollowRedirects = false
             PinnedHostTls.configure(this, certDER)
         }
 

@@ -165,6 +165,7 @@ func (d *Dashboard) benchmarkStream(w http.ResponseWriter, r *http.Request) {
 	write := func(event benchmarkProgressEvent) bool {
 		// Bound slow-client writes; ResponseRecorder does not support deadlines.
 		_ = controller.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		defer controller.SetWriteDeadline(time.Time{})
 		return encoder.Encode(event) == nil && controller.Flush() == nil
 	}
 	go func() {

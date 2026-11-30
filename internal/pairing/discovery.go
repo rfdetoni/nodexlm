@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/url"
 	"sort"
@@ -15,7 +14,7 @@ import (
 	"time"
 )
 
-// LocalEndpoints returns coordinator addresses reachable on directly connected IPv4 networks.
+// LocalEndpoints returns directly connected addresses. Binding [::] opts into IPv6 ULA addresses.
 func LocalEndpoints(listenAddr string) []string {
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
@@ -34,7 +33,8 @@ func LocalEndpoints(listenAddr string) []string {
 			}
 			addrs, _ := i.Addrs()
 			for _, a := range addrs {
-				if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+				if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() &&
+					(n.IP.To4() != nil || host == "::" && n.IP.IsPrivate()) {
 					hosts = append(hosts, n.IP.String())
 				}
 			}
@@ -54,14 +54,16 @@ func LocalEndpoints(listenAddr string) []string {
 	return endpoints
 }
 
-// SameLAN is intentionally strict: only directly attached local IPv4 subnets
-// may enroll during pairing; loopback is allowed for local testing.
+// SameLAN admits directly attached IPv4 or IPv6 ULA addresses, plus loopback.
 func SameLAN(ip net.IP) bool {
-	if ip == nil || ip.To4() == nil {
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
 		return false
 	}
 	if ip.IsLoopback() {
 		return true
+	}
+	if ip.To4() == nil && !ip.IsPrivate() {
+		return false
 	}
 	interfaces, _ := net.Interfaces()
 	for _, i := range interfaces {
@@ -70,12 +72,28 @@ func SameLAN(ip net.IP) bool {
 		}
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.Contains(ip) {
+			if n, ok := a.(*net.IPNet); ok && n.Contains(ip) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// LANOrigin validates user-supplied origins before pairing sends any request.
+func LANOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/") ||
+		!SameLAN(net.ParseIP(u.Hostname())) {
+		return "", errors.New("enter an HTTPS origin with a directly attached LAN IP")
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return "", errors.New("enter an explicit Host port between 1 and 65535")
+	}
+	u.Path = ""
+	return u.String(), nil
 }
 
 // ListenDiscovery replies to one-shot UDP broadcast probes on the local LAN.
@@ -248,5 +266,3 @@ func SourceIP(remoteAddr string) net.IP {
 	}
 	return net.ParseIP(strings.Trim(host, "[]"))
 }
-
-func ListenAddress(host string, port int) string { return fmt.Sprintf("%s:%d", host, port) }

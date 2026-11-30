@@ -48,6 +48,7 @@ type InferenceSample struct {
 	Workloads                  []BenchmarkWorkload  `json:"workloads,omitempty"`
 	ElapsedMilliseconds        float64              `json:"elapsed_ms,omitempty"`
 	Runs                       int                  `json:"runs,omitempty"`
+	HardwareIdentity           string               `json:"hardware_identity,omitempty"`
 	Fingerprint                string               `json:"fingerprint,omitempty"`
 	NativeSystemInfo           string               `json:"native_system_info,omitempty"`
 	BenchmarkTopology          string               `json:"benchmark_topology,omitempty"`
@@ -232,17 +233,10 @@ func (m *Manager) recordInferenceWithLatency(model string, raw []byte, elapsed t
 func (m *Manager) InferenceSamples() []InferenceSample {
 	m.mu.Lock()
 	samples := []InferenceSample{}
-	children := []*Manager{}
 	for _, s := range m.samples {
 		samples = append(samples, s)
 	}
-	for _, c := range m.residents {
-		children = append(children, c)
-	}
 	m.mu.Unlock()
-	for _, c := range children {
-		samples = append(samples, c.InferenceSamples()...)
-	}
 	return samples
 }
 
