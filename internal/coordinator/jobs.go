@@ -1,18 +1,37 @@
 package coordinator
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/rfdetoni/nodexlm/internal/protocol"
 	"net/http"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
+const renewableJobTTL = 40 * time.Second
+
 type jobEvents struct {
-	changed chan struct{}
-	frames  []json.RawMessage
-	bytes   int
+	changed    chan struct{}
+	frames     []json.RawMessage
+	bytes      int
+	leaseUntil time.Time
+}
+
+func (s *Server) expireJobLeaseLocked(j *protocol.Job, now time.Time) {
+	if j == nil || j.Status != "running" && j.Status != "cancelled" {
+		return
+	}
+	n, events := s.nodes[j.NodeID], s.events[j.ID]
+	if n == nil || n.active != j.ID || events == nil || events.leaseUntil.IsZero() || now.Before(events.leaseUntil) {
+		return
+	}
+	n.active, n.device.Busy = "", false
+	if j.Status == "running" {
+		j.Status, j.Error, j.Completed = "failed", "execution lease expired", &now
+	}
+	s.notifyLocked(j.ID)
 }
 
 func (s *Server) notifyLocked(id string) {
@@ -71,6 +90,17 @@ func (s *Server) nodeJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "job not found")
 		return
 	}
+	now := time.Now()
+	s.expireJobLeaseLocked(j, now)
+	if r.Method == http.MethodPost {
+		n := s.nodes[id]
+		if j.Status != "running" || j.RenewalSeconds == 0 || n == nil || n.active != j.ID {
+			fail(w, http.StatusConflict, "job lease cannot be renewed")
+			return
+		}
+		s.events[j.ID].leaseUntil = now.Add(renewableJobTTL)
+		n.device.LastSeen = now
+	}
 	respond(w, 200, map[string]string{"status": j.Status})
 }
 func (s *Server) streamChunk(w http.ResponseWriter, r *http.Request) {
@@ -89,10 +119,19 @@ func (s *Server) streamChunk(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid stream event")
 		return
 	}
+	if bytes.IndexByte(in.Data, '\n') >= 0 || bytes.IndexByte(in.Data, '\r') >= 0 {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, in.Data); err != nil {
+			fail(w, 400, "invalid stream event")
+			return
+		}
+		in.Data = compact.Bytes()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	jid := r.PathValue("id")
 	j := s.jobs[jid]
+	s.expireJobLeaseLocked(j, time.Now())
 	e := s.events[jid]
 	n := s.nodes[id]
 	if j == nil || n == nil || j.NodeID != id || n.active != jid || j.Status != "running" || !j.Request.Stream || e == nil {
@@ -110,37 +149,44 @@ func (s *Server) streamChunk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) waitChat(w http.ResponseWriter, r *http.Request, id string, stream bool) {
-	defer func() { s.mu.Lock(); s.cancelLocked(id, "client disconnected or deadline exceeded"); s.mu.Unlock() }()
-	ctx, cancel := context.WithTimeout(r.Context(), jobDeadline+20*time.Second)
-	defer cancel()
+	defer func() { s.mu.Lock(); s.cancelLocked(id, "client disconnected"); s.mu.Unlock() }()
+	ctx := r.Context()
 	started := false
+	controller := http.NewResponseController(w)
+	emit := func(payload []byte) error {
+		if !started {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Accel-Buffering", "no")
+			started = true
+		}
+		_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		defer controller.SetWriteDeadline(time.Time{})
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			return err
+		}
+		return controller.Flush()
+	}
 	for {
 		s.mu.Lock()
-		j := *s.jobs[id]
+		job := s.jobs[id]
 		events := s.events[id]
+		if job == nil || events == nil {
+			s.mu.Unlock()
+			return
+		}
+		j := *job
 		frames := events.frames
-		events.frames = nil
+		events.frames, events.bytes = nil, 0
 		changed := events.changed
 		s.mu.Unlock()
 		for _, frame := range frames {
-			if !started {
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.Header().Set("X-Accel-Buffering", "no")
-				started = true
-			}
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", frame); err != nil {
-				return
-			}
-			if http.NewResponseController(w).Flush() != nil {
+			if err := emit(frame); err != nil {
 				return
 			}
 		}
 		if j.Status == "completed" {
 			if stream {
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				_ = http.NewResponseController(w).Flush()
+				_ = emit([]byte("[DONE]"))
 			} else {
 				respond(w, 200, map[string]any{"id": j.ID, "object": "chat.completion", "created": j.Created.Unix(), "model": j.Request.Model, "choices": []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": j.Result}, "finish_reason": "stop"}}})
 			}
@@ -149,8 +195,7 @@ func (s *Server) waitChat(w http.ResponseWriter, r *http.Request, id string, str
 		if j.Status == "failed" || j.Status == "cancelled" {
 			if started {
 				raw, _ := json.Marshal(map[string]string{"error": j.Error})
-				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-				_ = http.NewResponseController(w).Flush()
+				_ = emit(raw)
 			} else {
 				fail(w, 502, j.Error)
 			}
@@ -159,9 +204,6 @@ func (s *Server) waitChat(w http.ResponseWriter, r *http.Request, id string, str
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			if !started && r.Context().Err() == nil {
-				fail(w, 504, "inference timed out")
-			}
 			return
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -80,8 +81,15 @@ func benchmarkModel(key string) string {
 }
 
 func (m *Manager) loadBenchmarks() {
-	body, err := os.ReadFile(filepath.Join(m.dir, "benchmarks.json"))
+	file, err := os.Open(filepath.Join(m.dir, "benchmarks.json"))
 	if err != nil {
+		return
+	}
+	defer file.Close()
+	const maxBenchmarkCacheBytes = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(file, maxBenchmarkCacheBytes+1))
+	if err != nil || len(body) > maxBenchmarkCacheBytes {
+		slog.Warn("Ignoring unreadable or oversized benchmark cache")
 		return
 	}
 	var records []InferenceSample

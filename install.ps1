@@ -5,7 +5,9 @@ param(
     [ValidateSet('edge','stable')]
     [string]$Channel = 'edge',
     [string]$InstallDir = '',
-    [switch]$VerifyProvenance
+    [switch]$VerifyProvenance,
+    [string]$OfflineReleaseDirectory = '',
+    [string]$TrustedRoot = ''
 )
 
 Set-StrictMode -Version Latest
@@ -33,10 +35,21 @@ try {
     try {
         $archivePath = Join-Path $temporary $archiveName
         $checksumsPath = Join-Path $temporary 'SHA256SUMS.txt'
-        Write-Host "NodexLM: Downloading $archiveName ($Channel)"
-        # Invoke-WebRequest validates TLS and follows GitHub release redirects.
-        Invoke-WebRequest -Uri "$releaseUrl/SHA256SUMS.txt" -OutFile $checksumsPath -UseBasicParsing
-        Invoke-WebRequest -Uri "$releaseUrl/$archiveName" -OutFile $archivePath -UseBasicParsing
+        $offline = -not [string]::IsNullOrWhiteSpace($OfflineReleaseDirectory)
+        if ($offline) {
+            $bundle = Join-Path $OfflineReleaseDirectory "$archiveName.intoto.jsonl"
+            if ([string]::IsNullOrWhiteSpace($TrustedRoot) -or
+                -not (Test-Path -LiteralPath $TrustedRoot -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $bundle -PathType Leaf)) {
+                throw 'Offline installation requires a local attestation bundle and pre-trusted root'
+            }
+            Copy-Item -LiteralPath (Join-Path $OfflineReleaseDirectory 'SHA256SUMS.txt') -Destination $checksumsPath
+            Copy-Item -LiteralPath (Join-Path $OfflineReleaseDirectory $archiveName) -Destination $archivePath
+        } else {
+            Write-Host "NodexLM: Downloading $archiveName ($Channel)"
+            Invoke-WebRequest -Uri "$releaseUrl/SHA256SUMS.txt" -OutFile $checksumsPath -UseBasicParsing
+            Invoke-WebRequest -Uri "$releaseUrl/$archiveName" -OutFile $archivePath -UseBasicParsing
+        }
         $checksumLine = Get-Content -LiteralPath $checksumsPath | Where-Object {
             $_ -match '^([a-fA-F0-9]{64})\s+\*?(\S+)$' -and $Matches[2] -ceq $archiveName
         } | Select-Object -First 1
@@ -46,9 +59,15 @@ try {
         $expected = $Matches[1].ToLowerInvariant()
         $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -cne $expected) { throw 'SHA-256 mismatch: download rejected' }
-        if ($VerifyProvenance) {
+        if ($offline -or $Channel -eq 'stable' -or $VerifyProvenance) {
             if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'GitHub CLI is required to verify release provenance' }
-            & gh attestation verify $archivePath --repo rfdetoni/nodexlm
+            $attest = @('attestation', 'verify', $archivePath, '--repo', 'rfdetoni/nodexlm',
+                '--signer-workflow', 'rfdetoni/nodexlm/.github/workflows/desktop-binaries.yml',
+                '--predicate-type', 'https://slsa.dev/provenance/v1', '--deny-self-hosted-runners')
+            if ($offline) {
+                $attest += @('--bundle', $bundle, '--custom-trusted-root', $TrustedRoot)
+            }
+            & gh @attest
             if ($LASTEXITCODE -ne 0) { throw 'Release provenance verification failed' }
         }
         # Explicitly reject unexpected ZIP entries before extraction, including
@@ -73,7 +92,20 @@ try {
         & $binary version | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Downloaded binary did not start successfully' }
         $destination = Join-Path $InstallDir 'nodexlm.exe'
-        Copy-Item -LiteralPath $binary -Destination $destination -Force
+        $staged = Join-Path $InstallDir (".nodexlm-" + [guid]::NewGuid().ToString('N') + ".exe")
+        try {
+            Copy-Item -LiteralPath $binary -Destination $staged
+            if ([System.IO.File]::Exists($destination)) {
+                [System.IO.File]::Replace($staged, $destination, [System.Management.Automation.Language.NullString]::Value)
+            } else {
+                [System.IO.File]::Move($staged, $destination)
+            }
+        }
+        finally {
+            if ([System.IO.File]::Exists($staged)) {
+                [System.IO.File]::Delete($staged)
+            }
+        }
         Write-Host "NodexLM installed: $destination"
 
         # Keep existing REG_EXPAND_SZ entries unexpanded; .NET environment

@@ -3,6 +3,11 @@ package dev.nodexlm.app
 import java.net.URI
 import java.net.URLDecoder
 
+private val invitationPattern = Regex("""v2\.([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])\.([0-9a-f]{64})""")
+
+internal fun pairingInvitationPin(code: String): String? =
+    invitationPattern.matchEntire(code)?.groupValues?.get(2)
+
 /** The QR is untrusted input and never enrolls a node automatically. */
 internal fun parsePairingLink(raw: String): Pair<String,String> {
     require(raw.length <= 2048)
@@ -19,11 +24,11 @@ internal fun parsePairingLink(raw: String): Pair<String,String> {
     require(params.keys == setOf("host","code"))
     val host = requireNotNull(params["host"])
     val code = requireNotNull(params["code"])
-    require(code.length == 8 && code.all { it in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" })
+    require(pairingInvitationPin(code) != null)
     val endpoint = URI(host)
     require(endpoint.scheme == "https" && !endpoint.host.isNullOrBlank() &&
         endpoint.rawUserInfo == null && endpoint.rawQuery == null && endpoint.rawFragment == null &&
         (endpoint.rawPath.isNullOrEmpty() || endpoint.rawPath == "/"))
-    require(endpoint.port == -1 || endpoint.port in 1..65535)
+    require(endpoint.port in 1..65535)
     return host.trimEnd('/') to code
 }

@@ -52,6 +52,7 @@ type Session struct {
 	failures    int
 	perIP       map[string]int
 	joined      int
+	invitations map[[32]byte]time.Time
 }
 
 func GenerateCode() (string, error) {
@@ -143,8 +144,12 @@ func NewSession(certDER []byte, ttl time.Duration) (*Session, string, error) {
 	}
 	return p, code, nil
 }
+func (p *Session) open() bool {
+	return p != nil && time.Now().Before(p.expires) && p.joined < 16
+}
+
 func (p *Session) Active() bool {
-	return p != nil && time.Now().Before(p.expires) && p.failures < 40 && p.joined < 16
+	return p.open() && p.failures < 40
 }
 func (p *Session) Offer(endpoint string) Offer {
 	return Offer{Endpoint: endpoint, Salt: base64.RawURLEncoding.EncodeToString(p.salt[:]), Nonce: base64.RawURLEncoding.EncodeToString(p.nonce[:]), Proof: hex.EncodeToString(p.proof[:]), Expires: p.expires}
@@ -156,15 +161,19 @@ func (p *Session) Attempt(code, ip string) bool {
 	if !p.Active() || p.perIP[ip] >= 5 {
 		return false
 	}
-	candidate := sha256.Sum256([]byte(code))
-	expected := sha256.Sum256([]byte(p.code))
-	if !ValidCode(code) || subtle.ConstantTimeCompare(candidate[:], expected[:]) != 1 {
+	if !p.matchesCode(code) {
 		p.failures++
 		p.perIP[ip]++
 		return false
 	}
 	p.joined++
 	return true
+}
+
+func (p *Session) matchesCode(code string) bool {
+	candidate := sha256.Sum256([]byte(code))
+	expected := sha256.Sum256([]byte(p.code))
+	return ValidCode(code) && subtle.ConstantTimeCompare(candidate[:], expected[:]) == 1
 }
 
 func VerifyOffer(code string, offer Offer, certDER []byte) error {
@@ -205,8 +214,9 @@ func VerifyOffer(code string, offer Offer, certDER []byte) error {
 // Call VerifyOffer BEFORE sending any secret or enrollment request.
 func FetchUntrustedOffer(ctx context.Context, endpoint string) (Offer, []byte, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return Offer{}, nil, errors.New("HTTPS endpoint required")
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Port() == "" ||
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return Offer{}, nil, errors.New("HTTPS origin with explicit port required")
 	}
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 3 * time.Second},
@@ -238,7 +248,8 @@ func FetchUntrustedOffer(ctx context.Context, endpoint string) (Offer, []byte, e
 			}
 			return nil
 		},
-	}}}
+	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/v1/pairing/offer", nil)
 	if err != nil {
 		return Offer{}, nil, err

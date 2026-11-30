@@ -90,3 +90,18 @@ func TestLostRPCGuestsDetectsIndividualSessionReplacement(t *testing.T) {
 		t.Fatalf("replacement masked native session loss: %v", got)
 	}
 }
+
+func TestModelSessionsExcludePreflightEvenWhenItClosesLate(t *testing.T) {
+	before := map[string]rpcmesh.TunnelStats{"guest": {Epoch: 1, Connected: 2, Idle: 1, NativeSessions: [8]uint64{5}}}
+	loaded := map[string]rpcmesh.TunnelStats{"guest": {Epoch: 1, Connected: 2, NativeSessions: [8]uint64{5, 6}}}
+	nodes := []string{"guest"}
+	sessions := modelRPCSessions(nodes, before, loaded)
+	after := map[string]rpcmesh.TunnelStats{"guest": {Epoch: 1, Connected: 2, Idle: 1, NativeSessions: [8]uint64{6}}}
+	if lost := lostRPCGuests(nodes, sessions, after, true); len(lost) != 0 {
+		t.Fatalf("preflight shutdown looked like a model failure: %v", lost)
+	}
+	after["guest"] = rpcmesh.TunnelStats{Epoch: 1, Connected: 2, Idle: 1, NativeSessions: [8]uint64{7}}
+	if lost := lostRPCGuests(nodes, sessions, after, true); len(lost) != 1 {
+		t.Fatalf("lost model session was masked by a replacement: %v", lost)
+	}
+}

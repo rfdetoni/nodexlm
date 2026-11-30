@@ -33,7 +33,8 @@ const (
 	maxBody        = 1 << 20
 	leaseWait      = 20 * time.Second
 	heartbeatGrace = 65 * time.Second
-	jobDeadline    = 4 * time.Minute
+	queuedJobTTL   = 4 * time.Minute
+	legacyJobTTL   = 4 * time.Minute
 )
 
 type nodeState struct {
@@ -153,6 +154,7 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("GET /v1/pairing/offer", s.pairingOffer)
 	if administrative {
 		mux.HandleFunc("POST /v1/pairing/start", s.pairingStart)
+		mux.HandleFunc("POST /v1/pairing/invitation", s.pairingNewInvitation)
 	}
 	mux.HandleFunc("POST /v1/pairing/enroll", s.pairingEnroll)
 	mux.HandleFunc("POST /v1/nodes/heartbeat", s.heartbeat)
@@ -165,6 +167,7 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("CONNECT /v1/nodes/rpc/tunnel", s.rpcTunnel)
 	mux.HandleFunc("POST /v1/nodes/result/{id}", s.result)
 	mux.HandleFunc("GET /v1/nodes/jobs/{id}", s.nodeJob)
+	mux.HandleFunc("POST /v1/nodes/jobs/{id}/renew", s.nodeJob)
 	mux.HandleFunc("POST /v1/nodes/chunks/{id}", s.streamChunk)
 	if administrative {
 		mux.HandleFunc("GET /v1/nodes", s.listNodes)
@@ -555,6 +558,12 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 				j.Status = "running"
 				j.NodeID = id
 				j.Started = &now
+				ttl := legacyJobTTL
+				if req.RenewableJobLease {
+					ttl = renewableJobTTL
+					j.RenewalSeconds = int(ttl / time.Second)
+				}
+				s.events[jid].leaseUntil = now.Add(ttl)
 				n.active = jid
 				n.device.Busy = true
 				result := *j
@@ -603,6 +612,7 @@ func (s *Server) result(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j := s.jobs[jid]
+	s.expireJobLeaseLocked(j, time.Now())
 	n := s.nodes[id]
 	if j == nil || j.NodeID != id || n == nil || (j.Status != "running" && j.Status != "cancelled") || n.active != jid {
 		fail(w, 409, "job is not leased to node")
@@ -782,21 +792,13 @@ func (s *Server) Cleanup(ctx context.Context) {
 			s.mu.Lock()
 			now := time.Now()
 			for _, j := range s.jobs {
-				if (j.Status == "running" || j.Status == "cancelled") && j.Started != nil && now.Sub(*j.Started) > jobDeadline {
-					j.Status = "failed"
-					j.Error = "execution lease expired"
-					j.Completed = &now
-					if n := s.nodes[j.NodeID]; n != nil && n.active == j.ID {
-						n.active = ""
-						n.device.Busy = false
-					}
-				}
-				if j.Status == "queued" && now.Sub(j.Created) > jobDeadline {
+				s.expireJobLeaseLocked(j, now)
+				if j.Status == "queued" && now.Sub(j.Created) > queuedJobTTL {
 					j.Status = "failed"
 					j.Error = "no compatible node available"
 					j.Completed = &now
+					s.notifyLocked(j.ID)
 				}
-				s.notifyLocked(j.ID)
 				if (j.Status == "completed" || j.Status == "failed" || j.Status == "cancelled") && j.Completed != nil && now.Sub(*j.Completed) > time.Hour {
 					delete(s.jobs, j.ID)
 					delete(s.events, j.ID)

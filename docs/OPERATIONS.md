@@ -44,7 +44,22 @@ On Linux, `docker compose up --build -d` starts an unprivileged Host with a pers
 
 CLI release archives carry GitHub artifact attestations and a CycloneDX inventory (`nodexlm.cdx.json`) of the CLI, Go standard library, declared Go modules and shipped archives/packages. Separately downloaded native runtimes are outside this CLI SBOM. Review their pinned revision/hashes independently.
 
-Set `NODEXLM_VERIFY_PROVENANCE=1` for the POSIX installer or use `install.ps1 -VerifyProvenance` to require `gh attestation verify --repo rfdetoni/nodexlm` before executing the downloaded binary. GitHub CLI and any credentials it requires must already be configured. Old releases without attestations fail this mode. Checksums still protect transfer integrity when provenance verification is not requested. This is artifact provenance, not Authenticode or a third-party security audit.
+Stable desktop installation requires GitHub CLI and a SLSA attestation from
+`rfdetoni/nodexlm/.github/workflows/desktop-binaries.yml` on a GitHub-hosted
+runner. Edge supports the same verification with
+`NODEXLM_VERIFY_PROVENANCE=1` or `install.ps1 -VerifyProvenance`.
+
+For offline verification, provide the archive, `SHA256SUMS.txt` and the
+`<archive>.intoto.jsonl` attestation bundle in `NODEXLM_OFFLINE_RELEASE_DIR`.
+Set `NODEXLM_ATTESTATION_TRUSTED_ROOT` to a trusted root provisioned separately.
+On Windows use `-OfflineReleaseDirectory` and `-TrustedRoot`. The archive
+is executed only after both checksum and publisher verification succeed.
+
+A desktop operator can set `NODEXLM_RPC_MIRROR_URL` to a public HTTPS base
+containing `<pinned-release>/<archive>`. The runtime uses the compiled-in
+digest and rejects redirects and private resolved addresses. A failed explicit
+mirror request is returned to the operator.
+
 
 The default remains experimental `edge` until a stable release exists; `NODEXLM_CHANNEL=stable` opts into GitHub's latest stable release. No stable version is invented by the installer.
 

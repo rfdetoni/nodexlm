@@ -166,7 +166,7 @@ private enum PairingStore {
                     Section("Host enrollment") {
                         TextField("https://192.168.1.5:8443", text: $guest.endpoint)
                             .textContentType(.URL).autocapitalization(.none).disableAutocorrection(true)
-                        SecureField("Temporary pairing code", text: $guest.code)
+                        SecureField("Pairing code or invitation", text: $guest.code)
                         Button("Pair") { guest.pair() }.disabled(guest.busy || guest.running)
                         Button("Forget enrollment", role: .destructive) { guest.forget() }.disabled(guest.busy || guest.running)
                     }

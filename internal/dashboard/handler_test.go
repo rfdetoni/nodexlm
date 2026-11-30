@@ -362,3 +362,19 @@ func TestLoadedModelAliasesShareInferenceAuthorization(t *testing.T) {
 		t.Fatalf("alias did not resolve to the exact loaded name: %q %t", got, ok)
 	}
 }
+
+func TestInvalidAuthenticationBackoffKeepsValidAccess(t *testing.T) {
+	h, _ := newTestUI(t)
+	for range 10 {
+		if res := req(h, http.MethodGet, "/v1/models", "wrong", "", nil); res.Code != 401 {
+			t.Fatalf("unexpected response before backoff: %d", res.Code)
+		}
+	}
+	res := req(h, http.MethodGet, "/v1/models", "wrong", "", nil)
+	if res.Code != 429 || res.Header().Get("Retry-After") == "" || !strings.Contains(res.Body.String(), "auth_rate_limit") {
+		t.Fatalf("authentication backoff missing: %d %s", res.Code, res.Body)
+	}
+	if res := req(h, http.MethodGet, "/v1/models", strings.Repeat("a", 64), "", nil); res.Code != 200 {
+		t.Fatalf("invalid attempts locked out a valid key: %d", res.Code)
+	}
+}

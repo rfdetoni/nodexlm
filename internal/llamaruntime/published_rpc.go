@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/safedownload"
 )
 
 // Each official NodexLM RPC bundle uses exactly the same pinned llama.cpp
@@ -51,32 +54,38 @@ func publishedRPCSupported(backend string) bool {
 	return revision.Published[runtime.GOOS+"/"+runtime.GOARCH+"/"+backend] != ""
 }
 
-func publishedChecksum(body []byte, name string) (string, error) {
-	result := ""
-	for _, line := range strings.Split(string(body), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 || strings.TrimPrefix(fields[1], "*") != name {
-			continue
-		}
-		hash := strings.ToLower(fields[0])
-		if len(hash) != 64 {
-			return "", errors.New("invalid published RPC checksum length")
-		}
-		if _, err := hex.DecodeString(hash); err != nil {
-			return "", errors.New("invalid published RPC checksum characters")
-		}
-		if result != "" {
-			return "", errors.New("duplicate published RPC checksum entry")
-		}
-		result = hash
+func fetchPublishedRPC(ctx context.Context, home, backend, baseURL string) (string, string, error) {
+	digest, known := pinnedRPCDigest(baseURL, backend)
+	if !known || digest == "" {
+		return "", "", errors.New("no compiled-in digest for this RPC runtime")
 	}
-	if result == "" {
-		return "", fmt.Errorf("published RPC checksum missing for %s", name)
+	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Port() != "" || len(via) > 8 {
+			return errors.New("unsafe RPC runtime redirect")
+		}
+		switch req.URL.Hostname() {
+		case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
+			return nil
+		default:
+			return errors.New("RPC runtime redirect left the release service")
+		}
+	}}
+	if mirror := os.Getenv("NODEXLM_RPC_MIRROR_URL"); mirror != "" && baseURL == publishedRPCBaseURL {
+		u, err := url.Parse(mirror)
+		if err != nil || safedownload.ValidateURL(u) != nil || u.RawQuery != "" || u.ForceQuery || u.RawPath != "" {
+			return "", "", errors.New("invalid RPC mirror HTTPS base URL")
+		}
+		baseURL = strings.TrimRight(u.String(), "/") + "/" + revision.RPCRelease
+		client = safedownload.Client()
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("RPC mirror redirects are disabled")
+		}
 	}
-	return result, nil
+	defer client.CloseIdleConnections()
+	return installPinnedRPC(ctx, home, backend, baseURL, digest, client)
 }
 
-func fetchPublishedRPC(ctx context.Context, home, backend, baseURL string) (string, string, error) {
+func installPinnedRPC(ctx context.Context, home, backend, baseURL, expected string, client *http.Client) (string, string, error) {
 	name := fmt.Sprintf("nodexlm-rpc_%s_%s_%s_%s.tar.gz", Version, runtime.GOOS, runtime.GOARCH, backend)
 	dest := distributedDir(home, backend)
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
@@ -87,50 +96,6 @@ func fetchPublishedRPC(ctx context.Context, home, backend, baseURL string) (stri
 		return "", "", err
 	}
 	defer os.RemoveAll(stage)
-
-	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" || len(via) > 8 {
-			return errors.New("unsafe RPC runtime redirect")
-		}
-		return nil
-	}}
-	get := func(filename string, max int64) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/"+filename, nil)
-		if err != nil {
-			return nil, err
-		}
-		response, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("RPC runtime %s HTTP %d", filename, response.StatusCode)
-		}
-		if response.ContentLength > max {
-			return nil, errors.New("RPC runtime response exceeds limit")
-		}
-		b, err := io.ReadAll(io.LimitReader(response.Body, max+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(b)) > max {
-			return nil, errors.New("RPC runtime response exceeds limit")
-		}
-		return b, nil
-	}
-
-	manifest, err := get("SHA256SUMS.txt", 128<<10)
-	if err != nil {
-		return "", "", err
-	}
-	expected, err := publishedChecksum(manifest, name)
-	if err != nil {
-		return "", "", err
-	}
-	if pinned, known := pinnedRPCDigest(baseURL, backend); known && (pinned == "" || expected != pinned) {
-		return "", "", errors.New("RPC manifest disagrees with pinned artifact hash")
-	}
 
 	// Stream the large archive to disk instead of buffering it in Go's heap.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/"+name, nil)
@@ -164,9 +129,6 @@ func fetchPublishedRPC(ctx context.Context, home, backend, baseURL string) (stri
 	actual := hex.EncodeToString(hash.Sum(nil))
 	if actual != expected {
 		return "", "", errors.New("RPC runtime archive SHA-256 mismatch")
-	}
-	if pinned, known := pinnedRPCDigest(baseURL, backend); known && (pinned == "" || actual != pinned) {
-		return "", "", errors.New("RPC runtime archive disagrees with pinned SHA-256")
 	}
 	if _, err := file.Seek(0, 0); err != nil {
 		return "", "", err

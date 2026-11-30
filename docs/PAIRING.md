@@ -18,7 +18,18 @@ O código temporário **não** substitui `nodexlm web-token`, que é o acesso ad
 nodexlm guest --server https://192.168.1.100:8443
 ```
 
-No Android, informe o endereço HTTPS do Host e o mesmo código de pareamento.
+No Android, informe o endereço HTTPS do Host e o código de pareamento.
+
+No painel do Host, **Exibir QR Code** gera um convite de uso único com validade
+de até dois minutos e o pin do certificado. Escaneie pelo Android. Para iOS ou
+CLI, copie o convite e informe também o endereço HTTPS do Host. Na CLI, use
+`nodexlm guest --server https://192.168.1.100:8443 --code -` e cole o convite
+no prompt de entrada. Use o QR e o app Android da mesma revisão.
+
+Um Guest desktop já pareado pode usar `--server` para registrar um novo endereço
+do mesmo Host. O certificado, a identidade do cluster e o epoch precisam
+corresponder ao cadastro existente. Em redes IPv6 com ULA diretamente conectada,
+use um endereço como `https://[fd00::20]:8443` com o Host escutando em IPv6.
 
 ## Revogação
 
@@ -34,7 +45,7 @@ O comando `pairing` gera um novo código temporário e não substitui as credenc
 
 ## Limites e recomendações
 
-O esquema combina código aleatório, compromisso criptográfico PBKDF2, TLS e verificação/fixação do certificado. **Não é um PAKE padronizado auditado** (por exemplo, SPAKE2+ ou OPAQUE). Ele deve permanecer restrito à LAN confiável; não exponha a porta do coordenador à Internet sem revisão de segurança.
+O fluxo de código curto combina código aleatório, compromisso criptográfico PBKDF2, TLS e verificação/fixação do certificado. **Não é um PAKE padronizado auditado** (por exemplo, SPAKE2+ ou OPAQUE). Ele deve permanecer restrito à LAN confiável; não exponha a porta do coordenador à Internet sem revisão de segurança.
 
 Proteja o conteúdo de `~/.nodexlm` e não publique tokens, certificados ou logs com credenciais. Para acessar o painel de outra máquina, prefira um túnel SSH ao invés de abrir a interface administrativa na rede.
 

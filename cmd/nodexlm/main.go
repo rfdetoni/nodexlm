@@ -5,10 +5,8 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -517,9 +515,16 @@ func join(args []string) error {
 	var certPin string
 	var err error
 	if *code != "" {
-		validated := pairing.Normalize(*code)
-		if !pairing.ValidCode(validated) {
-			return errors.New("--code must contain 8 alphanumeric characters")
+		validated := strings.TrimSpace(*code)
+		_, invitation := pairing.InvitationPin(validated)
+		if invitation && *server == "" {
+			return errors.New("an invitation requires the Host HTTPS origin in --server")
+		}
+		if !invitation {
+			validated = pairing.Normalize(validated)
+			if !pairing.ValidCode(validated) {
+				return errors.New("--code must contain an 8-character code or invitation")
+			}
 		}
 		var candidateEndpoints []string
 		if *server != "" {
@@ -537,28 +542,21 @@ func join(args []string) error {
 			return errors.New("no coordinator discovered; check LAN/Wi-Fi isolation and UDP firewall, or provide --server")
 		}
 		for _, endpoint := range candidateEndpoints {
-			u, parseErr := url.Parse(endpoint)
-			if parseErr != nil || u.Scheme != "https" || !pairing.SameLAN(net.ParseIP(u.Hostname())) {
+			endpoint, originErr := pairing.LANOrigin(endpoint)
+			if originErr != nil {
 				continue
 			}
-			offer, der, fetchErr := pairing.FetchUntrustedOffer(c, endpoint)
-			if fetchErr != nil {
+			pin, pinErr := pairing.EnrollmentPin(c, endpoint, validated, *fingerprint)
+			if pinErr != nil {
 				continue
 			}
-			if *fingerprint != "" && pairing.VerifyFingerprint(der, *fingerprint) != nil {
-				continue
-			}
-			if verifyErr := pairing.VerifyOffer(validated, offer, der); verifyErr != nil {
-				continue
-			}
-			pinSum := sha256.Sum256(der)
 			if cli != nil {
-				if certPin == hex.EncodeToString(pinSum[:]) {
+				if certPin == pin {
 					continue
-				} // multiple interfaces of one coordinator
+				}
 				return errors.New("multiple coordinators match this code; specify --server explicitly")
 			}
-			certPin = hex.EncodeToString(pinSum[:])
+			certPin = pin
 			cli, err = netclient.New(endpoint, "", "")
 			if err != nil {
 				return err
@@ -667,9 +665,9 @@ func guest(args []string) error {
 			return fmt.Errorf("enable Guest debug logging: %w", err)
 		}
 		defer stop()
-		slog.Debug("Guest configuration", "host", *server, "backend", *backend, "tunnels", *tunnels, "transport", *address)
+		slog.Debug("Guest configuration", "manual_host", *server != "", "backend", *backend, "tunnels", *tunnels, "transport", *address)
 	}
-	if _, err := config.ReadAgent(*dir); err != nil || *rejoin {
+	if paired, err := config.ReadAgent(*dir); err != nil || *rejoin {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("Guest credentials: %w", err)
 		}
@@ -709,6 +707,11 @@ func guest(args []string) error {
 			return err
 		}
 	} else {
+		if *server != "" {
+			if err := updateGuestAddress(*dir, paired, *server); err != nil {
+				return err
+			}
+		}
 		fmt.Println("Guest já pareado. Reutilizando credenciais existentes.")
 	}
 	if *engineName != "rpc" {
@@ -765,7 +768,13 @@ func newPairing(args []string) error {
 	}
 	fmt.Printf("NODEXLM PAIRING CODE: %s (valid %s)\n", result.Code, result.Expires)
 	if *qrHost != "" {
-		return printPairingQR(c, *qrHost, result.Code)
+		var invite struct {
+			Value string `json:"invite"`
+		}
+		if _, err := cli.Request(c, http.MethodPost, "/v1/pairing/invitation", map[string]string{"code": result.Code}, &invite); err != nil {
+			return err
+		}
+		return printPairingQR(c, *qrHost, invite.Value)
 	}
 	return nil
 }

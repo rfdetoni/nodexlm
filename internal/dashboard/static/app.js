@@ -919,6 +919,7 @@ bindAction('unload',async()=>{await api('/api/unload','POST',{});notice('Modelo 
 // The 8-character code is a short-lived *pairing* credential, not the
 // admin bearer token nor an already-enrolled node's long-lived credential.
 let pairingSession = null;
+let pairingInvite = null;
 let pairingRequestBusy = false;
 let pairingAutoRenew = false;
 let pairingRetryAt = 0;
@@ -939,7 +940,10 @@ function pairingTTL(payload) {
 function pairingSecondsLeft(){
  return pairingSession ? Math.max(0,Math.ceil((pairingSession.expiresAt-pairingNow())/1000)) : 0;
 }
-function clearPairingQR(){const image=$('pairQRImage');image.hidden=true;image.src='';}
+function clearPairingQR(){
+ const image=$('pairQRImage');image.hidden=true;image.src='';
+ pairingInvite=null;$('copyPairInvite').hidden=true;
+}
 function clearPairingSession(){
  clearPairingQR();
  pairingSession=null;pairingAutoRenew=false;pairingRetryAt=0;
@@ -987,7 +991,7 @@ function renderPairingSession(){
  if(!pairingSession){area.hidden=true;return;}
  area.hidden=false;
  const seconds=pairingSecondsLeft(),remainingMs=Math.max(0,pairingSession.expiresAt-pairingNow());
- if(seconds===0&&!$('pairQRImage').hidden)clearPairingQR();
+ if(pairingInvite&&(seconds===0||pairingNow()>=pairingInvite.expiresAt))clearPairingQR();
  $('pairCode').textContent=seconds>0?pairingSession.code:'Código expirado';
  $('pairCountdown').textContent=String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
  $('pairProgress').max=pairingSession.ttl;
@@ -1013,7 +1017,17 @@ bindAction('pairQR',async()=>{
   const result=await api('/api/pairing/qr','POST',{host,code:session.code});
   if(token!==startingToken||pairingSession!==session||!pairingSecondsLeft()||$('pairQRHost').value.trim()!==host)return;
   if(!result.png||result.png.length>350000||!/^[A-Za-z0-9+/=]+$/.test(result.png))throw Error('QR inválido.');
+  if(!/^v2\.[A-Za-z0-9_-]{43}\.[0-9a-f]{64}$/.test(result.invite||''))throw Error('Convite inválido.');
+  const ttl=Number(result.expires_in_ms);
+  if(!Number.isFinite(ttl)||ttl<=0||ttl>120000)throw Error('Convite expirado.');
+  pairingInvite={value:result.invite,expiresAt:pairingNow()+ttl};
   $('pairQRImage').src='data:image/png;base64,'+result.png;$('pairQRImage').hidden=false;
+  $('copyPairInvite').hidden=false;
+});
+bindAction('copyPairInvite',async()=>{
+ if(!pairingInvite||pairingNow()>=pairingInvite.expiresAt)throw Error('Gere outro convite.');
+ if(!navigator.clipboard?.writeText)throw Error('Cópia automática indisponível neste navegador.');
+ await navigator.clipboard.writeText(pairingInvite.value);notice('Convite copiado');
 });
 $('pairQRHost').addEventListener('input',clearPairingQR);
 $('pair').addEventListener('click',()=>guard(()=>generatePairingCode(false)));

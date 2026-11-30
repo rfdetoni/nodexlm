@@ -18,8 +18,11 @@ import (
 
 // medianInferenceSample chooses a real measured run, not an average that
 // could mask a first-token or scheduling outlier.
-func medianInferenceSample(samples []InferenceSample) InferenceSample {
+func medianInferenceSample(samples []InferenceSample, byLatency bool) InferenceSample {
 	sort.SliceStable(samples, func(i, j int) bool {
+		if byLatency {
+			return samples[i].ElapsedMilliseconds < samples[j].ElapsedMilliseconds
+		}
 		return samples[i].TokensPerSecond < samples[j].TokensPerSecond
 	})
 	return samples[len(samples)/2]
@@ -137,7 +140,7 @@ func (m *Manager) benchmarkSeriesDuration(ctx context.Context, model, nodeID str
 			}
 		}
 		row := benchmarkRound{RPCStatsBefore: snapshot()}
-		sample, err := m.measureInferenceDuration(roundCtx, settings, model, nodeID, extended, provider, duration, fixed)
+		sample, err := m.measureInferenceDuration(roundCtx, settings, model, nodeID, extended, provider, duration, 0, fixed)
 		if err != nil {
 			return nil, err
 		}
@@ -170,10 +173,10 @@ func (m *Manager) benchmarkSeriesDuration(ctx context.Context, model, nodeID str
 }
 
 func (m *Manager) measureInference(ctx context.Context, settings Settings, model, nodeID string, extended bool, provider func() []RPCGuest, frozen ...*benchmarkPlacement) (InferenceSample, error) {
-	return m.measureInferenceDuration(ctx, settings, model, nodeID, extended, provider, 0, frozen...)
+	return m.measureInferenceDuration(ctx, settings, model, nodeID, extended, provider, 0, 0, frozen...)
 }
 
-func (m *Manager) measureInferenceDuration(ctx context.Context, settings Settings, model, nodeID string, extended bool, provider func() []RPCGuest, duration time.Duration, frozen ...*benchmarkPlacement) (InferenceSample, error) {
+func (m *Manager) measureInferenceDuration(ctx context.Context, settings Settings, model, nodeID string, extended bool, provider func() []RPCGuest, duration time.Duration, maxMedianMS float64, frozen ...*benchmarkPlacement) (InferenceSample, error) {
 	benchmarkPhase(ctx, "inspect", "")
 	if settings.VisionProjector != "" {
 		return InferenceSample{}, errors.New("text inference benchmarks require vision projector disabled")
@@ -423,9 +426,14 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 		}
 		measurements = append(measurements, sample)
 		benchmarkMeasured(ctx, "sample", "", i+1, runs, sample)
+		// Two slow runs already fix the lower bound of a three-run median.
+		if i == 1 && maxMedianMS > 0 && measurements[0].ElapsedMilliseconds >= maxMedianMS &&
+			sample.ElapsedMilliseconds >= maxMedianMS {
+			break
+		}
 	}
 	// A median resists a single noisy network, thermal or scheduling outlier.
-	sample := medianInferenceSample(slices.Clone(measurements))
+	sample := medianInferenceSample(slices.Clone(measurements), maxMedianMS > 0)
 	sample.Measurements = measurements
 	if extended {
 		sample.Workloads = benchmarkWorkloads(ctx, engine, key, request, settings.ContextTokens)
@@ -437,7 +445,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	sample.BenchmarkTopology = topology
 	sample.LoadMilliseconds = loadMilliseconds
 	sample.Kind = "benchmark"
-	sample.Runs = runs
+	sample.Runs = len(measurements)
 	sample.MeasuredAt = time.Now()
 	sample.Fingerprint = m.benchmarkSignature(requested, model)
 	if sample.Fingerprint == "" {

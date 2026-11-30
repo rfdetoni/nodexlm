@@ -6,6 +6,8 @@ set -eu
 REPO='https://github.com/rfdetoni/nodexlm'
 CHANNEL=${NODEXLM_CHANNEL:-edge}
 INSTALL_DIR=${NODEXLM_INSTALL_DIR:-"${HOME:-}/.local/bin"}
+offline_dir=${NODEXLM_OFFLINE_RELEASE_DIR:-}
+trusted_root=${NODEXLM_ATTESTATION_TRUSTED_ROOT:-}
 
 fail() { printf 'NodexLM: %s\n' "$*" >&2; exit 1; }
 info() { printf 'NodexLM: %s\n' "$*" >&2; }
@@ -20,7 +22,6 @@ case "$CHANNEL" in
   *) fail 'NODEXLM_CHANNEL must be edge, stable, or a vX.Y.Z tag' ;;
 esac
 
-command -v curl >/dev/null 2>&1 || fail 'curl is required'
 command -v tar >/dev/null 2>&1 || fail 'tar is required'
 command -v mktemp >/dev/null 2>&1 || fail 'mktemp is required'
 
@@ -45,11 +46,21 @@ tmp_dir=$(mktemp -d "$INSTALL_DIR/.nodexlm-install.XXXXXXXX") || fail 'cannot cr
 cleanup() { rm -rf -- "$tmp_dir"; }
 trap cleanup EXIT HUP INT TERM
 
-info "Downloading $archive ($CHANNEL)"
-curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 \
-  "$RELEASE_URL/SHA256SUMS.txt" -o "$tmp_dir/SHA256SUMS.txt" || fail 'could not download checksums'
-curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 \
-  "$RELEASE_URL/$archive" -o "$tmp_dir/$archive" || fail 'could not download executable'
+if [ -n "$offline_dir" ]; then
+  bundle="$offline_dir/$archive.intoto.jsonl"
+  [ -n "$trusted_root" ] && [ -f "$trusted_root" ] && [ -f "$bundle" ] ||
+    fail 'offline installation requires a local attestation bundle and pre-trusted root'
+  cp -- "$offline_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt" &&
+    cp -- "$offline_dir/$archive" "$tmp_dir/$archive" ||
+    fail 'offline release archive or checksum unavailable'
+else
+  command -v curl >/dev/null 2>&1 || fail 'curl is required'
+  info "Downloading $archive ($CHANNEL)"
+  curl --proto =https --proto-redir =https --fail --location --silent --show-error --retry 3 --connect-timeout 15 \
+    "$RELEASE_URL/SHA256SUMS.txt" -o "$tmp_dir/SHA256SUMS.txt" || fail 'could not download checksums'
+  curl --proto =https --proto-redir =https --fail --location --silent --show-error --retry 3 --connect-timeout 15 \
+    "$RELEASE_URL/$archive" -o "$tmp_dir/$archive" || fail 'could not download executable'
+fi
 
 # Parse only an exact, anchored checksum record for the selected archive.
 expected=$(awk -v name="$archive" '
@@ -69,9 +80,15 @@ else
   fail 'sha256sum, shasum or openssl is required for checksum verification'
 fi
 [ "$expected" = "$actual" ] || fail 'SHA-256 mismatch: download rejected'
-if [ "${NODEXLM_VERIFY_PROVENANCE:-0}" = 1 ]; then
+if [ -n "$offline_dir" ] || [ "$CHANNEL" != edge ] || [ "${NODEXLM_VERIFY_PROVENANCE:-0}" = 1 ]; then
   command -v gh >/dev/null 2>&1 || fail 'GitHub CLI is required to verify release provenance'
-  gh attestation verify "$tmp_dir/$archive" --repo rfdetoni/nodexlm || fail 'release provenance verification failed'
+  set -- "$tmp_dir/$archive" --repo rfdetoni/nodexlm \
+    --signer-workflow rfdetoni/nodexlm/.github/workflows/desktop-binaries.yml \
+    --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners
+  if [ -n "$offline_dir" ]; then
+    set -- "$@" --bundle "$bundle" --custom-trusted-root "$trusted_root"
+  fi
+  gh attestation verify "$@" || fail 'release provenance verification failed'
 fi
 
 # Release packages always contain a top-level nodexlm executable.

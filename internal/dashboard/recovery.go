@@ -29,6 +29,28 @@ func filterRPCGuests(guests []RPCGuest, excluded map[string]bool) []RPCGuest {
 	return out
 }
 
+// Capture sessions established after preflight. A concurrent close of an
+// earlier probe cannot be mistaken for loss of the resident model's session.
+func modelRPCSessions(nodes []string, before, after map[string]rpcmesh.TunnelStats) map[string]rpcmesh.TunnelStats {
+	sessions := make(map[string]rpcmesh.TunnelStats, len(nodes))
+	for _, id := range nodes {
+		current, ok := after[id]
+		if !ok {
+			continue
+		}
+		previous := before[id]
+		if current.Epoch == previous.Epoch {
+			for i, session := range current.NativeSessions {
+				if session != 0 && slices.Contains(previous.NativeSessions[:], session) {
+					current.NativeSessions[i] = 0
+				}
+			}
+		}
+		sessions[id] = current
+	}
+	return sessions
+}
+
 // Detect only observable relay loss, not idle capacity or transient latency.
 // Established native sessions must not be silently reused after a relay epoch
 // change or the disappearance of all previously claimed connections.

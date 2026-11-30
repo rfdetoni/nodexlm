@@ -44,3 +44,4 @@ jobs:
           go test ./internal/rpcmesh -run '^$' -fuzz '^FuzzRPCProgressFragmentation$' -fuzztime 60s -parallel 2
           go test ./internal/pairing -run '^$' -fuzz '^FuzzVerifyOfferRejectsMalformedDiscovery$' -fuzztime 60s -parallel 2
           go test ./internal/llamaruntime -run '^$' -fuzz '^FuzzRuntimeArchivePath$' -fuzztime 60s -parallel 2
+          go test ./internal/protocol -run '^$' -fuzz '^FuzzPeerGrantVerification$' -fuzztime 60s -parallel 2

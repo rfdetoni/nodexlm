@@ -68,8 +68,9 @@ func (c RuntimeCapability) MatchesRPCWire(wire [3]byte) bool {
 }
 
 type Device struct {
-	BuildCommit string `json:"build_commit,omitempty"`
-	AppVersion  string `json:"app_version,omitempty"`
+	RenewableJobLease bool   `json:"renewable_job_lease,omitempty"`
+	BuildCommit       string `json:"build_commit,omitempty"`
+	AppVersion        string `json:"app_version,omitempty"`
 
 	ID                string   `json:"id"`
 	Name              string   `json:"name"`
@@ -113,17 +114,18 @@ type Credential struct {
 }
 
 type Job struct {
-	ID        string          `json:"id"`
-	NodeID    string          `json:"node_id,omitempty"`
-	Request   ChatRequest     `json:"request"`
-	Kind      string          `json:"kind,omitempty"`
-	Decision  json.RawMessage `json:"decision,omitempty"`
-	Status    string          `json:"status"`
-	Created   time.Time       `json:"created_at"`
-	Started   *time.Time      `json:"started_at,omitempty"`
-	Completed *time.Time      `json:"completed_at,omitempty"`
-	Result    string          `json:"result,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	RenewalSeconds int             `json:"renewal_seconds,omitempty"`
+	ID             string          `json:"id"`
+	NodeID         string          `json:"node_id,omitempty"`
+	Request        ChatRequest     `json:"request"`
+	Kind           string          `json:"kind,omitempty"`
+	Decision       json.RawMessage `json:"decision,omitempty"`
+	Status         string          `json:"status"`
+	Created        time.Time       `json:"created_at"`
+	Started        *time.Time      `json:"started_at,omitempty"`
+	Completed      *time.Time      `json:"completed_at,omitempty"`
+	Result         string          `json:"result,omitempty"`
+	Error          string          `json:"error,omitempty"`
 }
 
 type JobResult struct {

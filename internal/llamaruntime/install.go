@@ -522,6 +522,9 @@ func EnsureDistributed(ctx context.Context, home, requested string) (string, str
 		if publishedErr == nil {
 			publishedErr = errors.New("downloaded runtime lacks RPC support")
 		}
+		if os.Getenv("NODEXLM_RPC_MIRROR_URL") != "" {
+			return "", "", fmt.Errorf("explicit RPC mirror failed: %w", publishedErr)
+		}
 		slog.Warn("Verified RPC runtime unavailable; trying alternate installation", "backend", backend, "error", publishedErr)
 	}
 	// Existing official archives may already include matching RPC binaries.

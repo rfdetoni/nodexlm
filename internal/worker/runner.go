@@ -85,6 +85,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			profile = hardware.Collect(deviceName, models)
 			profile.BuildCommit, profile.AppVersion = r.BuildCommit, r.AppVersion
+			profile.RenewableJobLease = true
 			profile.Runtime.Installed = true
 			if r.Runtime != "" {
 				profile.Runtime.Engine = r.Runtime
@@ -136,34 +137,13 @@ func (r *Runner) Run(ctx context.Context) error {
 			continue
 		}
 		r.Logger.Info("inference job started", "job_id", work.ID, "model", work.Request.Model)
-		jobCtx, stop := context.WithTimeout(ctx, 3*time.Minute)
+		jobCtx, stop := r.beginJob(ctx, work)
 
-		monitorDone := make(chan struct{})
-		go func() {
-			defer close(monitorDone)
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-jobCtx.Done():
-					return
-				case <-ticker.C:
-					var state struct {
-						Status string `json:"status"`
-					}
-					pollCtx, cancel := context.WithTimeout(jobCtx, 5*time.Second)
-					status, err := r.Client.Request(pollCtx, http.MethodGet, "/v1/nodes/jobs/"+work.ID, nil, &state)
-					cancel()
-					if status == http.StatusUnauthorized || status == http.StatusNotFound || err == nil && state.Status != "running" {
-						stop()
-						return
-					}
-				}
-			}
-		}()
 		var answer string
 		var generateErr error
-		if work.Kind == "decision" {
+		if jobCtx.Err() != nil {
+			generateErr = jobCtx.Err()
+		} else if work.Kind == "decision" {
 			if r.Decider == nil || work.Request.Model != r.DecisionModel {
 				generateErr = errors.New("decision worker cannot run requested model")
 			} else {
@@ -196,8 +176,10 @@ func (r *Runner) Run(ctx context.Context) error {
 			answer, generateErr = r.Engine.Generate(jobCtx, work.Request)
 		}
 
+		if generateErr == nil && jobCtx.Err() != nil {
+			generateErr = jobCtx.Err()
+		}
 		stop()
-		<-monitorDone
 		out := boundedResult(answer, generateErr)
 		resultCtx, done := context.WithTimeout(ctx, 15*time.Second)
 		_, err = r.Client.Request(resultCtx, http.MethodPost, "/v1/nodes/result/"+work.ID, out, nil)
@@ -207,6 +189,75 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// A renewable assignment has a shorter worker-side safety bound. A worker
+// must stop sending output after losing contact with the lease owner.
+func (r *Runner) beginJob(ctx context.Context, work protocol.Job) (context.Context, func()) {
+	path := "/v1/nodes/jobs/" + work.ID
+	method := http.MethodGet
+	var jobCtx context.Context
+	var cancel context.CancelFunc
+	var window time.Duration
+	if work.RenewalSeconds >= 12 && work.RenewalSeconds <= 120 {
+		window = time.Duration(work.RenewalSeconds) * time.Second / 2
+		path += "/renew"
+		method = http.MethodPost
+		jobCtx, cancel = context.WithCancel(ctx)
+	} else {
+		jobCtx, cancel = context.WithTimeout(ctx, 3*time.Minute)
+	}
+	poll := func(deadline time.Time) (bool, bool) {
+		pollCtx, stop := context.WithDeadline(jobCtx, deadline)
+		defer stop()
+		var state struct {
+			Status string `json:"status"`
+		}
+		status, err := r.Client.Request(pollCtx, method, path, nil, &state)
+		if err == nil {
+			return state.Status == "running", state.Status != "running"
+		}
+		return false, status == http.StatusUnauthorized || status == http.StatusNotFound || status == http.StatusConflict
+	}
+
+	lastRenewal := time.Now()
+	if window > 0 {
+		ok, _ := poll(lastRenewal.Add(5 * time.Second))
+		if !ok {
+			cancel()
+			return jobCtx, cancel
+		}
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			now := time.Now()
+			deadline := now.Add(5 * time.Second)
+			if window > 0 && lastRenewal.Add(window).Before(deadline) {
+				deadline = lastRenewal.Add(window)
+			}
+			ok, lost := poll(deadline)
+			if ok {
+				lastRenewal = now
+			}
+			if lost || window > 0 && !time.Now().Before(lastRenewal.Add(window)) {
+				cancel()
+				return
+			}
+		}
+	}()
+	return jobCtx, func() {
+		cancel()
+		<-stopped
+	}
 }
 
 // boundedResult enforces BOTH the coordinator's 512 KiB text ceiling and

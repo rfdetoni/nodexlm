@@ -14,7 +14,7 @@ func TestBenchmarkMedianResistsOutlier(t *testing.T) {
 		{TokensPerSecond: 24, Seconds: 1},
 		{TokensPerSecond: 23, Seconds: 1.1},
 	}
-	got := medianInferenceSample(measured)
+	got := medianInferenceSample(measured, false)
 	if got.TokensPerSecond != 23 || got.Seconds != 1.1 {
 		t.Fatalf("median should be one complete observed run: %+v", got)
 	}

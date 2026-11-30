@@ -858,7 +858,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	m.engine = engine
 	m.loadedRPCSessions = nil
 	if usingRPC && m.rpcStatsProvider != nil {
-		m.loadedRPCSessions = m.rpcStatsProvider()
+		m.loadedRPCSessions = modelRPCSessions(m.loadRPCNodes, m.loadRPCBaseline, m.rpcStatsProvider())
 	}
 	m.loadedTopology = buildInferenceTopology(s, loadedMeta, loadedSize, loadedBudget, loadedSelection, loadedGuests, devicePlacement, engine)
 	m.loadUploadPlan = nil

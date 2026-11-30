@@ -3,8 +3,14 @@
 package protocol
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -96,4 +102,47 @@ func TestValidatePrivatePeerAddress(t *testing.T) {
 			t.Fatalf("unsafe peer address %q accepted", bad)
 		}
 	}
+}
+
+func FuzzPeerGrantVerification(f *testing.F) {
+	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{4}, ed25519.SeedSize))
+	pub := priv.Public().(ed25519.PublicKey)
+	curve := elliptic.P256()
+	targetDER, err := x509.MarshalPKIXPublicKey(&ecdsa.PublicKey{Curve: curve, X: curve.Params().Gx, Y: curve.Params().Gy})
+	if err != nil {
+		f.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	valid, err := SignPeerGrant(priv, PeerGrant{
+		ClusterID: "cluster-a", Epoch: 3, SourceNodeID: "node-src", TargetPeerID: "node-dst",
+		TargetPubKey: hex.EncodeToString(targetDER), Scope: "cache", SHA256: strings.Repeat("a", 64), Size: 1024,
+		Nonce:    strings.Repeat("a", 32),
+		IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(raw)
+	f.Add([]byte(`{"signature":"00","epoch":3}`))
+	f.Fuzz(func(t *testing.T, input []byte) {
+		if len(input) > 4<<10 {
+			return
+		}
+		var grant PeerGrant
+		if json.Unmarshal(input, &grant) != nil {
+			return
+		}
+		if VerifyPeerGrant(grant, pub, "cluster-a", 3, "node-src", "cache", now) != nil {
+			return
+		}
+		want, _ := valid.canonicalBytes()
+		got, _ := grant.canonicalBytes()
+		if !bytes.Equal(got, want) {
+			t.Fatal("different payload accepted under the seed grant signature")
+		}
+	})
 }

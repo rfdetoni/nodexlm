@@ -110,9 +110,11 @@ def main():
                 second_dir.mkdir(mode=0o700)
                 with api('/v1/pairing/start','POST',{}) as resp:
                     code2 = json.load(resp)['code']
+                with api('/v1/pairing/invitation','POST',{'code':code2}) as resp:
+                    invite = json.load(resp)['invite']
                 subprocess.run([str(CLI),'join','--dir',str(second_dir),'--name','e2e-guest-2',
-                    '--server',f'https://127.0.0.1:{lan_port}','--code',code2,'--fingerprint',fingerprint],
-                    env=env,check=True,capture_output=True,timeout=20)
+                    '--server',f'https://127.0.0.1:{lan_port}','--code','-'],
+                    input=invite+'\n',text=True,env=env,check=True,capture_output=True,timeout=20)
                 second_log = (root/'guest2.log').open('w+')
                 guest_logs.append(second_log)
                 guest2 = subprocess.Popen([str(CLI),'rpc-node','--rpc-device',os.environ.get('NODEXLM_TEST_RPC_DEVICE',''),

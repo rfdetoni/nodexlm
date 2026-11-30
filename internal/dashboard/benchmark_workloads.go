@@ -70,7 +70,7 @@ func benchmarkWorkloads(ctx context.Context, engine *local.Managed, key string, 
 				benchmarkMeasured(ctx, "context_sample", workload.name, i+1, 3, sample)
 			}
 			if len(samples) == 3 {
-				sample := medianInferenceSample(slices.Clone(samples))
+				sample := medianInferenceSample(slices.Clone(samples), false)
 				sample.Measurements = samples
 				sample.Runs = 3
 				row.Sample = &sample
