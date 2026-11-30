@@ -182,12 +182,18 @@ def main():
             topology=json.load(api('/api/inference/topology'))
             assert topology['loaded'] and sum(n['layers'] for n in topology['nodes']) == topology['blocks'],topology
             assert len(topology['nodes']) == guest_count+1,topology
+            report = json.load(api('/api/status'))['runtime']['last_load']
+            assert report['total_ms'] >= report['native_ms'] > 0, report
+            assert {n['id'] for n in nodes} == set(report['guests']), report
             if os.environ.get('NODEXLM_TEST_PREPLANNED_UPLOAD') == '1' and guest_count == 2:
                 load_after = json.load(api('/api/cluster'))['rpc_stats']
                 for node in nodes:
                     key = node['id']
                     assert load_after[key]['relay_epoch'] == load_before[key]['relay_epoch'], key
                     assert load_after[key]['bytes_to_guest'] > load_before[key]['bytes_to_guest'], key
+                    upload = report['guests'][key]
+                    assert upload['name'] == node['name'] and upload['to_guest_bytes'] > 0, upload
+                    assert 0 <= upload['last_activity_ms_since_start'] <= report['native_ms'] + 1, upload
                 print('PASS: both independent Guests received native traffic during model load')
             assert json.load(api('/api/inference/activity'))['in_flight'] == 0
             if os.environ.get('NODEXLM_TEST_DEVICE_MICROBENCH') == '1':

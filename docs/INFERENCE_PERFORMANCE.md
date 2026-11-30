@@ -23,7 +23,7 @@ Use a mesma versão do GGUF, hash, prompt, contexto, `batch_size`, `ubatch_size`
 2. Para cada Guest online e conectado por RPC, selecione **Medir em: Guest** e repita três vezes. Os resultados de Guests incluem TLS/relay e o backend do dispositivo, não são iguais ao throughput do `llama-cli` diretamente no celular.
 3. Repita no Android com backend **CPU**, depois **GPU Vulkan**, reiniciando o serviço RPC entre mudanças. **Automático** escolhe apenas um backend; **Híbrido** combina CPU e GPU apenas sob consentimento.
 4. Aplique `Velocidade` e confira **Ver plano**. Para modelo que cabe no Host, deve indicar Host local a menos que um Guest inteiro tenha benchmark comparável mais rápido; force `Capacidade` apenas para investigar uso de memória agregada.
-5. Meça separadamente **TTFT** (tempo até o primeiro texto), **decode** e **tempo total**, repetindo prompt com e sem `cache_prompt` em igualdade de condições.
+5. Meça separadamente **TTFT** (primeiro evento gerado), **primeiro texto**, **decode** e **tempo total**, repetindo prompt com e sem `cache_prompt` em igualdade de condições.
 6. Se a geração ainda ficar em ~0,3 t/s, compare a diferença CPU/Vulkan, RTT e MiB/s (botão **Medir rede** por Guest), camadas por dispositivo no plano, `/api/cluster` (`rpc_stats`) e `/api/observability`. Registre se os bytes RPC crescem durante a geração, não apenas no upload inicial.
 
 ### Como interpretar
@@ -39,6 +39,19 @@ Use a mesma versão do GGUF, hash, prompt, contexto, `batch_size`, `ubatch_size`
 Não paraleliza um token autoregressivo entre várias CPUs/GPU de maneira automaticamente mais rápida; não elimina as barreiras da implementação GGML RPC; não garante mais tokens/s por adicionar Androids. A validação em CI cobre compilação e regressões de seleção, não benchmarking físico de Android/Wi-Fi.
 
 A publicação/atualização do APK requer a assinatura de releases persistente descrita na documentação Android.
+
+## Carga e tráfego de inferência
+
+Em **Inferência**, a última carga mostra o tempo total de preparação, o tempo
+do runtime e os bytes RPC por Guest, com o instante da última atividade do
+relay. O tempo do runtime soma leitura de disco, envio, alocação e inicialização
+do contexto. Tráfego RPC pode incluir mensagens de controle. Uma substituição
+do relay invalida a medição daquele Guest.
+
+No **Chat**, os bytes até o primeiro evento e após esse evento correspondem
+à geração, com o modelo já carregado. Para medir a rede em ambos os sentidos,
+use o benchmark de cada Guest e habilite
+`NODEXLM_RPC_DIRECTIONAL_BENCH=1` no Host.
 
 ## Guest Linux com GPU dedicada + RAM (modo automático)
 

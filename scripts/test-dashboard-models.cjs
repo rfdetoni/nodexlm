@@ -164,7 +164,7 @@ async function main(){
   assert.ok(metrics.text.includes('Saída sem reasoning: 40 tokens'));
   assert.ok(metrics.text.includes('Reasoning observado (SSE): 42.9 t/s'));
   assert.ok(metrics.text.includes('Texto observado (SSE): 80.0 t/s'));
-  assert.ok(metrics.text.includes('Média total (inclui prompt): 33.3 t/s'));
+  assert.ok(metrics.text.includes('Média de saída (inclui prefill): 33.3 t/s'));
   const missing=vm.runInContext("chatRunMetrics({usage:{completion_tokens:100},elapsed:3,hasReasoning:true})",sandbox);
   assert.ok(missing.text.includes('contagem separada indisponível'));
   assert.ok(!missing.text.includes('Reasoning: 0 tokens'));
@@ -251,10 +251,16 @@ async function main(){
   vm.runInContext('renderLoadStatus('+JSON.stringify(transferring)+')',sandbox);
   assert.ok(get('loadingStatus').textContent.includes('Android Lab'),'use device name');
   assert.ok(!get('loadingStatus').textContent.includes('guest-123'),'never display raw guest ID');
-  assert.ok(get('loadingStatus').textContent.includes('RPC real'),
+  assert.ok(get('loadingStatus').textContent.includes('RPC na carga'),
     'measured bytes must appear independently of planned layer count');
   assert.ok(get('loadingStatus').textContent.includes('MiB/s'),
     'real transfer rate must be exposed separately from planned layers');
+  const finishedLoad={runtime:{loading:false,phase:'ready',last_load:{total_ms:11000,native_ms:9000,
+    guests:{'guest-123':{name:'Android Lab',to_guest_bytes:1048576,from_guest_bytes:128,last_activity_ms_since_start:8000}}}}};
+  vm.runInContext('renderLoadStatus('+JSON.stringify(finishedLoad)+')',sandbox);
+  assert.ok(get('loadingStatus').textContent.includes('9.00 s no runtime'));
+  assert.ok(get('loadingStatus').textContent.includes('Android Lab'));
+  assert.ok(get('loadingStatus').textContent.includes('8.00 s do início'));
   get('chatEffort').value='none';
   get('chatThinkingBudget').value='500';
   get('chatEffort').handlers.change();

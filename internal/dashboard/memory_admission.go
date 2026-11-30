@@ -6,7 +6,9 @@ import (
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
 	"github.com/rfdetoni/nodexlm/internal/hardware"
+	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/local"
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
 // estimateKVBytes returns the shared, lower-bound KV estimate used by
@@ -107,10 +109,23 @@ func (m *Manager) measureModelBudget(path string, s Settings, meta local.GGUFInf
 	if err != nil {
 		return 0, 0, "", err
 	}
-	profile := hardware.Collect("Host", nil)
-	if meta.Trellis {
-		profile = trellisHostProfile(profile, s)
-	}
+	profile := m.admissionHostProfile(hardware.Collect("Host", nil), s, meta)
 	budget, err := m.hostBudget(s, profile)
 	return size, budget, hardware.BenchmarkIdentity(profile), err
+}
+
+func (m *Manager) admissionHostProfile(profile protocol.Device, s Settings, meta local.GGUFInfo) protocol.Device {
+	if meta.Trellis {
+		return trellisHostProfile(profile, s)
+	}
+	cpu := s.HostGPU == "cpu" || s.GPULayers == "0"
+	if local.EffectiveBackend(s.Backend) == local.BackendLlama && (m.binary == "" || m.binary == "llama-server") {
+		backend, _ := llamaruntime.Backend(s.HostGPU)
+		cpu = cpu || backend == "cpu"
+	}
+	if cpu {
+		profile.GPUs = nil
+		profile.Runtime.RPCDevices = nil
+	}
+	return profile
 }
