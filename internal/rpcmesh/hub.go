@@ -52,6 +52,8 @@ type relay struct {
 	framedNativeFromGuest atomic.Uint64
 	epoch                 uint64
 	peers                 map[net.Conn]struct{}
+	sessions              map[uint64]*rpcProgress
+	stalledSessions       atomic.Uint64
 }
 
 var relayEpoch atomic.Uint64
@@ -372,22 +374,49 @@ func bridge(a, b net.Conn) { bridgeTracked(a, b, nil) }
 
 func bridgeTracked(a, b net.Conn, stats *relay) {
 	var once sync.Once
+	closeBoth := func() { once.Do(func() { _ = a.Close(); _ = b.Close() }) }
+	var progress *rpcProgress
+	var ticks <-chan time.Time
+	limit := rpcResponseTimeout()
+	if stats != nil {
+		var id uint64
+		id, progress = stats.beginSession()
+		defer stats.endSession(id)
+		if limit > 0 {
+			ticker := time.NewTicker(min(limit/4, 2*time.Second))
+			defer ticker.Stop()
+			ticks = ticker.C
+		}
+	}
 	done := make(chan struct{}, 2)
 	pump := func(dst, src net.Conn, toGuest bool) {
 		buffer := rpcCopyBuffers.Get().(*[]byte)
 		var out io.Writer = stallBoundWriter{conn: dst, timeout: rpcWriteTimeout}
 		if stats != nil {
 			out = relayWriter{Writer: out, relay: stats, toGuest: toGuest}
+			out = rpcObservedWriter{Writer: out, progress: progress, request: toGuest}
 		}
 		_, _ = io.CopyBuffer(out, src, *buffer)
 		rpcCopyBuffers.Put(buffer)
-		once.Do(func() { _ = a.Close(); _ = b.Close() })
+		closeBoth()
 		done <- struct{}{}
 	}
 	go pump(a, b, false) // Guest -> Host
 	go pump(b, a, true)  // Host -> Guest, including tensor uploads
-	<-done
-	<-done
+	for {
+		select {
+		case <-done:
+			<-done
+			return
+		case now := <-ticks:
+			if progress.stallAge(now) >= limit {
+				stats.stalledSessions.Add(1)
+				slog.Warn("RPC response watchdog expired", "guest_id", stats.nodeID, "timeout", limit)
+				closeBoth()
+				ticks = nil
+			}
+		}
+	}
 }
 func (h *Hub) Endpoints() []string {
 	h.mu.Lock()

@@ -497,6 +497,9 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 					n.device.GPUs = append([]protocol.GPUDevice(nil), req.GPUs...)
 				}
 			}
+			if req.Runtime.TrellisAndroidCandidate && n.device.Platform == "android" {
+				n.device.Runtime.TrellisAndroidCandidate = true
+			}
 			if req.Runtime.Engine != "" {
 				if rpcIdentityChanged(n.device.Runtime, req.Runtime) {
 					s.rpcHub.Remove(id)

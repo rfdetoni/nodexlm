@@ -78,3 +78,15 @@ func TestWatchRPCGenerationLeavesHealthyIdleSession(t *testing.T) {
 		t.Fatal(watched.Err())
 	}
 }
+
+func TestLostRPCGuestsDetectsIndividualSessionReplacement(t *testing.T) {
+	before := map[string]rpcmesh.TunnelStats{
+		"guest": {Epoch: 1, Connected: 3, Idle: 1, NativeSessions: [8]uint64{10, 11}},
+	}
+	after := map[string]rpcmesh.TunnelStats{
+		"guest": {Epoch: 1, Connected: 3, Idle: 1, NativeSessions: [8]uint64{11, 12}},
+	}
+	if got := lostRPCGuests([]string{"guest"}, before, after, true); !reflect.DeepEqual(got, []string{"guest"}) {
+		t.Fatalf("replacement masked native session loss: %v", got)
+	}
+}

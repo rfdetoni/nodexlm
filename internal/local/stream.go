@@ -104,10 +104,21 @@ func (m *Managed) withEndpoint(ctx context.Context, generate func(*Engine) error
 		m.mu.Lock()
 		err := m.ensure(ctx)
 		endpoint := m.endpoint
+		if err == nil && m.unhealthy {
+			err = errors.New("native runtime unhealthy; reload required")
+		}
+		if err == nil {
+			m.activeRequests++
+		}
 		m.mu.Unlock()
 		if err != nil {
 			return err
 		}
+		defer func() {
+			m.mu.Lock()
+			m.activeRequests--
+			m.mu.Unlock()
+		}()
 		return generate(endpoint)
 	}
 	m.mu.Lock()
@@ -118,6 +129,9 @@ func (m *Managed) withEndpoint(ctx context.Context, generate func(*Engine) error
 	}
 	if err := m.ensure(ctx); err != nil {
 		return err
+	}
+	if m.unhealthy {
+		return errors.New("native runtime unhealthy; reload required")
 	}
 	defer func() {
 		if !m.KeepLoaded {

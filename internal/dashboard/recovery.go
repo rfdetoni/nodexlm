@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
@@ -39,7 +40,16 @@ func lostRPCGuests(nodes []string, before, after map[string]rpcmesh.TunnelStats,
 		if !known || old.Epoch == 0 {
 			continue
 		}
-		if !present || now.Epoch != old.Epoch || now.Connected == 0 ||
+		missingSession := false
+		if established {
+			for _, session := range old.NativeSessions {
+				if session != 0 && !slices.Contains(now.NativeSessions[:], session) {
+					missingSession = true
+					break
+				}
+			}
+		}
+		if !present || now.Epoch != old.Epoch || now.Connected == 0 || missingSession ||
 			(established && old.Connected > old.Idle && now.Connected == now.Idle) {
 			failed = append(failed, id)
 		}
@@ -87,13 +97,13 @@ func (m *Manager) recoverPrimary(ctx context.Context, model string) error {
 	baseline := m.loadedRPCSessions
 	nodes := append([]string(nil), m.loadRPCNodes...)
 	eligible := !m.closed && !m.loading && !m.unloading && engine != nil &&
-		(model == "" || model == current) && len(engine.RPCServers) > 0
+		(model == "" || model == current)
 	m.mu.Unlock()
 	if !eligible {
 		return nil
 	}
 	lost := func() bool {
-		return engine.ProcessExited() || (provider != nil && len(lostRPCGuests(nodes, baseline, provider(), true)) > 0)
+		return engine.NativeUnhealthy() || (len(engine.RPCServers) > 0 && (engine.ProcessExited() || (provider != nil && len(lostRPCGuests(nodes, baseline, provider(), true)) > 0)))
 	}
 	if !lost() {
 		return nil
@@ -109,7 +119,7 @@ func (m *Manager) recoverPrimary(ctx context.Context, model string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	slog.Warn("Recovering primary model from confirmed native RPC session loss", "model", current)
+	slog.Warn("Recovering primary model from native process or RPC session failure", "model", current)
 	m.Unload()
 	return m.Load(ctx)
 }

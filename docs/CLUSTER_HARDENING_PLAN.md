@@ -45,3 +45,26 @@ protocol parity, including Trellis/Android. Physical matrix: CPU, Vulkan,
 CUDA, Metal, ARMv7/ARM64, mixed topology. Measure MTTR, load, prefill, decode,
 CPU and RAM against identical baseline. Do not declare native hang detection,
 release provenance, PAKE audit or physical acceptance complete from unit tests.
+
+## P0 follow-up
+
+- STAB-01 / EXTRA-01: track exact claimed native session IDs and response
+  progress for both pinned GGML ABIs. Default 120 s pending-response bound
+  (NODEXLM_RPC_RESPONSE_TIMEOUT=duration, 0 disables the application watchdog).
+  Native commands without responses are not treated as outstanding; a later
+  response-bearing command fences their execution. Unknown wire framing is
+  left untouched. A long legitimate pending operation can exceed the default:
+  tune the per-operation timeout for unusually slow hardware.
+- EXTRA-01: resident health monitor probes only idle native servers and marks
+  them unhealthy after two failures; existing recovery reloads before the next
+  request. It does not prove detection of all GPU hangs, especially host-only
+  computation with a responsive health endpoint.
+- EXTRA-02: count authenticated packaged Android candidates before their native
+  startup; signed runtime policy, exact ABI and native preflight still gate
+  execution. Existing explicit Trellis experimental enablement is retained.
+- SEC-01: stable Android and desktop tag workflows fail closed. Standard PAKE
+  migration or independent audit remains a release blocker; do not claim
+  implementation of a PAKE or replace it with a homegrown crypto protocol.
+
+Physical DROP/kill, prefill, slow ARMv7, and Trellis candidate interoperability
+must be verified before claiming P0 acceptance. No native pin changed.

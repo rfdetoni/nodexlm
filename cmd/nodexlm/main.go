@@ -345,7 +345,7 @@ func serve(args []string) error {
 					continue
 				}
 				if trellis {
-					if os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") != "1" && slices.Contains(profile.Runtime.RPCDevices, "gpu") {
+					if (profile.Platform == "android" || os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") != "1") && slices.Contains(profile.Runtime.RPCDevices, "gpu") {
 						continue
 					}
 					if profile.Runtime.RPCSourceCommit != llamaruntime.TrellisSourceCommit ||

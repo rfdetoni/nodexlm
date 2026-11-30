@@ -72,6 +72,14 @@ jobs:
       changed: ${{ steps.native.outputs.changed }}
       optional: ${{ steps.native.outputs.optional }}
     steps:
+      - name: Block stable release pending pairing security acceptance
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            echo '::error::Stable release blocked: standardized cross-platform PAKE or independent pairing security audit required (SEC-01). Edge and prerelease builds remain available.'
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: {persist-credentials: false, fetch-depth: 2}
       - id: native

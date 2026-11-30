@@ -76,6 +76,8 @@ type Managed struct {
 	systemInfo     string
 	runtimeRelease func()
 	nativeActivity atomic.Pointer[nativeTrace]
+	activeRequests int
+	unhealthy      bool
 }
 
 // nativeProcessExit ensures the child is reaped exactly once, even if it exits
@@ -195,6 +197,7 @@ func (m *Managed) ensure(ctx context.Context) error {
 		m.runtimeRelease = nil
 	}
 	m.nativeActivity.Store(nil)
+	m.unhealthy = false
 	if EffectiveBackend(m.Backend) == BackendLlama && (m.Binary == "" || m.Binary == "llama-server") {
 		executable, err := llamaruntime.AutoExecutable(ctx, config.DefaultDir(), m.Binary)
 		if err != nil {
@@ -447,6 +450,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 			m.endpoint = endpoint
 			m.systemInfo = stderr.SystemInfo()
 			m.nativeActivity.Store(trace)
+			if m.KeepLoaded {
+				go m.watchNativeHealth(exit, endpoint, launch.ReadyPath, EffectiveBackend(m.Backend), 20*time.Second)
+			}
 			slog.Info("Native inference model ready", "backend", EffectiveBackend(m.Backend),
 				"elapsed_seconds", int(time.Since(startedAt).Seconds()), "rpc_guests", len(m.RPCServers))
 			return nil
@@ -475,6 +481,7 @@ func (m *Managed) startupContext(ctx context.Context, timeout time.Duration) (co
 
 func (m *Managed) stopLocked() {
 	m.nativeActivity.Store(nil)
+	m.unhealthy = false
 	if m.started != nil {
 		if m.Backend == BackendOllama && m.endpoint != nil {
 			// Ask the native scheduler to release its runner before

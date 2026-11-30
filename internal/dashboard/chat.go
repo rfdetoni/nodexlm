@@ -77,6 +77,7 @@ func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, 
 	generationCtx = context.WithValue(generationCtx, generationActivityKey{}, generationActivity{manager: m, id: id})
 	req.Model = m.current
 	provider := m.rpcStatsProvider
+	loadedSessions := m.loadedRPCSessions
 	nodes := append([]string(nil), m.loadRPCNodes...)
 	m.mu.Unlock()
 	defer func() {
@@ -92,7 +93,11 @@ func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, 
 	start := time.Now()
 	if len(engine.RPCServers) > 0 && provider != nil && len(nodes) > 0 {
 		baseline := provider()
-		generationCtx, stopWatch := watchRPCGeneration(generationCtx, nodes, baseline, provider, 2*time.Second)
+		watchBaseline := baseline
+		if len(loadedSessions) != 0 {
+			watchBaseline = loadedSessions
+		}
+		generationCtx, stopWatch := watchRPCGeneration(generationCtx, nodes, watchBaseline, provider, 2*time.Second)
 		defer stopWatch()
 		var first map[string]rpcmesh.TunnelStats
 		generationCtx = context.WithValue(generationCtx, rpcPhaseSnapshotKey{}, func() { first = provider() })

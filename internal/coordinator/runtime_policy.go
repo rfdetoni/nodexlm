@@ -91,7 +91,11 @@ func (s *Server) SetTrellisRPC(enabled bool) int {
 			}
 			continue
 		}
-		if cap.RPCSourceCommit != llamaruntime.SourceCommit && cap.RPCSourceCommit != llamaruntime.TrellisSourceCommit {
+		// An authenticated Android preflight may announce a packaged candidate
+		// before any native process starts. Provisioning eligibility is separate
+		// from actual tunnel admission, which still requires the exact ABI.
+		candidate := n.device.Platform == "android" && cap.TrellisAndroidCandidate
+		if !candidate && cap.RPCSourceCommit != llamaruntime.SourceCommit && cap.RPCSourceCommit != llamaruntime.TrellisSourceCommit {
 			continue
 		}
 		if changed {
