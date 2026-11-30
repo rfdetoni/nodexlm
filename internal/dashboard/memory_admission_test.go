@@ -1,11 +1,13 @@
 package dashboard
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
 	"github.com/rfdetoni/nodexlm/internal/local"
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
 func TestMemoryAdmissionAccountsForContextAndBatch(t *testing.T) {
@@ -102,6 +104,30 @@ func TestModelExceedsBudgetPreservesExistingRounding(t *testing.T) {
 	} {
 		if got := modelExceedsBudget(tc.bytes, tc.budget); got != tc.tooLarge {
 			t.Fatalf("model=%d budget=%d: got %v, want %v", tc.bytes, tc.budget, got, tc.tooLarge)
+		}
+	}
+}
+
+func TestHostAdmissionUsesOnlyMemoryAccessibleByRuntime(t *testing.T) {
+	host := protocol.Device{
+		RAMBytes: 8 * clusterplan.GiB, AvailableRAMBytes: 3 * clusterplan.GiB,
+		GPUs: []protocol.GPUDevice{{MemoryType: "dedicated", VRAMBytes: 12 * clusterplan.GiB, FreeVRAMBytes: 11 * clusterplan.GiB}},
+	}
+	m := &Manager{}
+	tests := []struct {
+		settings Settings
+		wantGPU  bool
+	}{
+		{Settings{HostGPU: "auto", GPULayers: "auto"}, runtime.GOOS == "darwin"},
+		{Settings{HostGPU: "cpu", GPULayers: "auto"}, false},
+		{Settings{HostGPU: "vulkan", GPULayers: "0"}, false},
+		{Settings{HostGPU: "vulkan", GPULayers: "auto"}, true},
+	}
+	for _, tc := range tests {
+		profile := m.admissionHostProfile(host, tc.settings, local.GGUFInfo{})
+		budget, err := m.hostBudget(tc.settings, profile)
+		if err != nil || (budget > host.AvailableRAMBytes) != tc.wantGPU {
+			t.Fatalf("settings=%+v budget=%d error=%v", tc.settings, budget, err)
 		}
 	}
 }

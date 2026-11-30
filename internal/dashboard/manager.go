@@ -168,6 +168,7 @@ type Manager struct {
 	phaseStartedAt        time.Time
 	loadRPCNodes          []string
 	loadUploadPlan        *inferenceTopology
+	lastLoad              *modelLoadReport
 	loadRPCBaseline       map[string]rpcmesh.TunnelStats
 	loadedRPCSessions     map[string]rpcmesh.TunnelStats
 	modelAliases          map[string]string
@@ -287,6 +288,9 @@ func (m *Manager) State() map[string]any {
 	if m.nativeSystemInfo != "" {
 		state["native_system_info"] = m.nativeSystemInfo
 	}
+	if m.lastLoad != nil {
+		state["last_load"] = m.lastLoad
+	}
 	if m.loading {
 		state["started_at"] = m.loadStartedAt.UTC().Format(time.RFC3339)
 		state["elapsed_seconds"] = int(time.Since(m.loadStartedAt).Seconds())
@@ -295,27 +299,8 @@ func (m *Manager) State() map[string]any {
 			state["upload_plan"] = m.loadUploadPlan
 		}
 		state["phase_elapsed_seconds"] = int(time.Since(m.phaseStartedAt).Seconds())
-		if m.rpcStatsProvider != nil && len(m.loadRPCNodes) > 0 {
-			current := m.rpcStatsProvider()
-			nodes := make(map[string]map[string]any, len(m.loadRPCNodes))
-			for _, id := range m.loadRPCNodes {
-				now, baseline := current[id], m.loadRPCBaseline[id]
-				sent, received := uint64(0), uint64(0)
-				if now.BytesToGuest >= baseline.BytesToGuest {
-					sent = now.BytesToGuest - baseline.BytesToGuest
-				}
-				if now.BytesFromGuest >= baseline.BytesFromGuest {
-					received = now.BytesFromGuest - baseline.BytesFromGuest
-				}
-				last := now.LastActivityMS
-				if last < m.loadStartedAt.UnixMilli() {
-					last = 0
-				}
-				nodes[id] = map[string]any{"to_guest_bytes": sent, "from_guest_bytes": received,
-					"connected": now.Connected, "idle": now.Idle, "last_activity_ms": last,
-					"wait_timeouts": now.WaitTimeouts - min(now.WaitTimeouts, baseline.WaitTimeouts)}
-			}
-			state["rpc_transfer"] = nodes
+		if m.rpcStatsProvider != nil && m.loadUploadPlan != nil {
+			state["rpc_transfer"] = loadTransfers(m.loadRPCNodes, m.loadRPCBaseline, m.rpcStatsProvider(), m.phaseStartedAt)
 		}
 	}
 	return state
@@ -536,6 +521,7 @@ func (m *Manager) beginLoad(cancel context.CancelFunc) error {
 		return err
 	}
 	m.loading = true
+	m.lastLoad = nil
 	m.loadStartedAt = time.Now()
 	m.phaseStartedAt = m.loadStartedAt
 	m.loadRPCNodes = nil
@@ -764,14 +750,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			if err := preflightRPCGuestsRuntime(ctx, meta.Trellis, selection.Guests, rpcEndpoints, guests...); err != nil {
 				return err
 			}
-			// HELLO and DEVICE_COUNT are not model tensor uploads. Reset the
-			// transfer baseline so the dashboard only shows bytes from actual
-			// model loading, not from the preflight handshake.
-			m.mu.Lock()
-			if m.rpcStatsProvider != nil {
-				m.loadRPCBaseline = m.rpcStatsProvider()
-			}
-			m.mu.Unlock()
+
 		}
 	} else {
 		// The preview and the actual local load must use the same memory
@@ -829,7 +808,6 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	m.setPhase("loading_model")
 	engine := managedFromSettings(s, resolved, path, s.Model, draftPath)
 	engine.TrellisRuntime = meta.Trellis
 	if meta.Trellis {
@@ -844,10 +822,17 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 			engine.GPULayers = "all"
 		}
 	}
-	m.mu.Lock()
-	m.loadUploadPlan = buildInferenceTopology(s, loadedMeta, loadedSize, loadedBudget, loadedSelection, loadedGuests, devicePlacement, engine)
-	m.mu.Unlock()
 	loadFingerprint := m.benchmarkSignature(s, s.Model)
+	plannedTopology := buildInferenceTopology(s, loadedMeta, loadedSize, loadedBudget, loadedSelection, loadedGuests, devicePlacement, engine)
+	m.setPhase("loading_model")
+	nativeStart := time.Now()
+	m.mu.Lock()
+	m.loadUploadPlan = plannedTopology
+	loadStats := m.rpcStatsProvider
+	if usingRPC && loadStats != nil {
+		m.loadRPCBaseline = loadStats()
+	}
+	m.mu.Unlock()
 	if err = engine.Load(ctx); err != nil {
 		engine.Close()
 		m.mu.Lock()
@@ -862,6 +847,11 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 		}
 		return err
 	}
+	var final map[string]rpcmesh.TunnelStats
+	if usingRPC && loadStats != nil {
+		final = loadStats()
+	}
+	finished := time.Now()
 	systemInfo := engine.SystemInfo()
 	m.mu.Lock()
 	if ctx.Err() != nil || m.unloading {
@@ -874,8 +864,24 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	}
 	m.engine = engine
 	m.loadedRPCSessions = nil
-	if usingRPC && m.rpcStatsProvider != nil {
-		m.loadedRPCSessions = modelRPCSessions(m.loadRPCNodes, m.loadRPCBaseline, m.rpcStatsProvider())
+	m.lastLoad = &modelLoadReport{TotalMilliseconds: finished.Sub(m.loadStartedAt).Milliseconds(),
+		NativeMilliseconds: finished.Sub(nativeStart).Milliseconds()}
+	if final != nil {
+		m.loadedRPCSessions = modelRPCSessions(m.loadRPCNodes, m.loadRPCBaseline, final)
+		m.lastLoad.Guests = loadTransfers(m.loadRPCNodes, m.loadRPCBaseline, final, nativeStart)
+		for _, node := range plannedTopology.Nodes {
+			if row, ok := m.lastLoad.Guests[node.NodeID]; ok {
+				row.Name = node.Name
+				m.lastLoad.Guests[node.NodeID] = row
+				activity := int64(-1)
+				if row.LastActivityOffsetMS != nil {
+					activity = *row.LastActivityOffsetMS
+				}
+				slog.Info("Model load RPC traffic", "guest_name", row.Name, "to_guest_bytes", row.Sent,
+					"from_guest_bytes", row.Received, "last_activity_ms_since_start", activity,
+					"wait_timeouts", row.WaitTimeouts)
+			}
+		}
 	}
 	m.loadedTopology = buildInferenceTopology(s, loadedMeta, loadedSize, loadedBudget, loadedSelection, loadedGuests, devicePlacement, engine)
 	m.loadUploadPlan = nil
@@ -908,6 +914,7 @@ func (m *Manager) Unload() {
 	m.engine = nil
 	m.loadedRPCSessions = nil
 	m.loadedTopology = nil
+	m.lastLoad = nil
 	m.activityWindow = nil
 	m.nativeSystemInfo = ""
 	m.current = ""

@@ -380,7 +380,22 @@ async function loadModelFolder() {
 function renderLoadStatus(status){
  const box=$('loadingStatus'),runtime=status.runtime||{};
  $('loadedTopology').hidden=!!runtime.loading;$('inferenceActivity').hidden=!!runtime.loading;
- if(!runtime.loading){box.replaceChildren();box.hidden=runtime.phase!=='cancelled'&&!runtime.runtime_notice;if(runtime.phase==='cancelled')box.append(el('p','','Carregamento cancelado. Nenhum modelo parcial foi mantido.'));else if(runtime.runtime_notice)box.append(el('p','muted',runtime.runtime_notice));return;}
+ if(!runtime.loading){
+  box.replaceChildren();
+  const last=runtime.last_load;
+  box.hidden=runtime.phase!=='cancelled'&&!runtime.runtime_notice&&!last;
+  if(runtime.phase==='cancelled')box.append(el('p','','Carregamento cancelado. Nenhum modelo parcial foi mantido.'));
+  if(runtime.runtime_notice)box.append(el('p','muted',runtime.runtime_notice));
+  if(last){
+   box.append(el('p','muted','Última carga: '+(last.total_ms/1000).toFixed(2)+' s no total · '+(last.native_ms/1000).toFixed(2)+' s no runtime'));
+   for(const [id,node] of Object.entries(last.guests||{})){
+    const activity=node.last_activity_ms_since_start;
+    const end=Number.isFinite(activity)?' · último tráfego a '+(activity/1000).toFixed(2)+' s do início':'';
+    box.append(el('p','muted',displayNodeName(id,node.name)+': '+fmtRPC(node.to_guest_bytes)+' enviados · '+fmtRPC(node.from_guest_bytes)+' recebidos'+end));
+   }
+  }
+  return;
+ }
  box.hidden=false;box.replaceChildren(el('strong','','Carregando '+(status.settings?.model||'GGUF')+' · '+String(runtime.phase||'preparando').replace(/_/g,' ')));
  box.append(action(runtime.phase==='cancelling'?'Cancelando…':'Cancelar carregamento','secondary',async()=>{const state=await api('/api/inference/cancel-load','POST',{});notice(state.phase==='ready'?'O modelo já terminou de carregar.':'Cancelamento solicitado; aguardando encerramento do runtime.');await refresh()},runtime.phase==='cancelling'));
  box.append(el('p','muted','Tempo decorrido: '+Math.floor((runtime.elapsed_seconds||0)/60)+'min '+(runtime.elapsed_seconds||0)%60+'s'));
@@ -391,7 +406,7 @@ function renderLoadStatus(status){
   const sent=channels.reduce((sum,[,node])=>sum+(Number(node.to_guest_bytes)||0),0);
   const last=Math.max(0,...channels.map(([,node])=>Number(node.last_activity_ms)||0));
   const idleFor=last>0?Math.max(0,Math.floor((Date.now()-last)/1000)):null;
-  box.append(el('p','muted','RPC real: '+fmt(sent)+' enviados · média '+(sent/1048576/seconds).toFixed(2)+' MiB/s.'));
+  box.append(el('p','muted','RPC na carga: '+fmt(sent)+' enviados · média na fase '+(sent/1048576/seconds).toFixed(2)+' MiB/s.'));
   if(runtime.phase==='loading_model' && seconds>120 && (last===0 || idleFor>120))box.append(el('p','rpc-stall-warning','Sem transferência RPC recente há mais de 2 min. Verifique os túneis e logs nativos.'));
  }
  const planned=runtime.upload_plan?.nodes||[];
@@ -735,7 +750,7 @@ function chatRunMetrics({usage,timings,elapsed,firstOutput,firstText,lastText,fi
  if(first!==null)parts.push('Primeiro evento gerado (TTFT observado): '+first.toFixed(2)+' s');
  if(visible!==null)parts.push('Primeiro texto: '+visible.toFixed(2)+' s');
  if(promptMs!==null)parts.push('Prefill nativo: '+(promptMs/1000).toFixed(2)+' s');
- if(totalRate!==null)parts.push('Média total (inclui prompt): '+totalRate.toFixed(1)+' t/s');
+ if(totalRate!==null)parts.push('Média de saída (inclui prefill): '+totalRate.toFixed(1)+' t/s');
  if(nativeRate!==null)parts.push('Decode nativo (inclui reasoning): '+nativeRate.toFixed(1)+' t/s');
  if(completion!==null)parts.push('Tokens de saída: '+completion);
  else if(native!==null)parts.push('Tokens decodificados (runtime): '+native);
@@ -835,8 +850,7 @@ async function sendChat(){
   const metrics=chatRunMetrics({usage,timings,elapsed,firstOutput:relative(firstGenerated),firstText:relative(first),lastText:relative(lastText),firstReasoning:relative(firstReasoning),lastReasoning:relative(lastReasoning),hasReasoning:!!reasoning,interleaved,external:!reader});
   if(rpcTraffic?.nodes?.length)metrics.text+=' · RPC nesta resposta (prefill+decode): '+rpcTraffic.nodes.map(n=>{
     const to=n.bytes_to_guest??n.bytes,from=n.bytes_from_guest??0;
-    const speed=Number.isFinite(n.to_guest_bytes_per_second)?' · '+(n.to_guest_bytes_per_second/(1024*1024)).toFixed(1)+' MiB/s para Guest':'';
-    return displayNodeName(n.node_id,n.name)+': enviado '+fmtRPC(to)+' · recebido '+fmtRPC(from)+speed+(n.estimated_layers!=null?' · ~'+n.estimated_layers+' camadas':'');
+    return displayNodeName(n.node_id,n.name)+': enviado '+fmtRPC(to)+' · recebido '+fmtRPC(from)+(n.estimated_layers!=null?' · ~'+n.estimated_layers+' camadas':'');
    }).join(', ')+' · Host: ~'+rpcTraffic.estimated_host_layers+' camadas';
   if(rpcTraffic?.until_first_event&&rpcTraffic?.after_first_event){const a=rpcTraffic.until_first_event,b=rpcTraffic.after_first_event;metrics.text+=' · RPC até primeiro evento: '+fmtRPC(a.bytes_to_guest+a.bytes_from_guest)+' · após primeiro evento: '+fmtRPC(b.bytes_to_guest+b.bytes_from_guest);}
   setChatMetrics(metrics.text,metrics.summary);
