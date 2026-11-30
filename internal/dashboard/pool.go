@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/rfdetoni/nodexlm/internal/hardware"
 	"github.com/rfdetoni/nodexlm/internal/local"
@@ -101,25 +102,75 @@ func (m *Manager) LoadModel(ctx context.Context, name string) error {
 	return nil
 }
 func (m *Manager) LoadedModels() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	models := []string{}
-	if m.engine != nil {
-		models = append(models, m.current)
-	}
-	for name := range m.residents {
-		models = append(models, name)
-	}
-	sort.Strings(models)
-	return models
+	return m.modelIDs(false)
 }
-func (m *Manager) HasModel(name string) bool {
-	for _, v := range m.LoadedModels() {
-		if v == name {
-			return true
+
+// SetModelAliases accepts comma-separated alias=filename.gguf bindings.
+func (m *Manager) SetModelAliases(spec string) error {
+	aliases := make(map[string]string)
+	if spec != "" {
+		for entry := range strings.SplitSeq(spec, ",") {
+			alias, name, ok := strings.Cut(entry, "=")
+			if !ok || len(alias) == 0 || len(alias) > 64 ||
+				strings.ContainsFunc(alias, func(r rune) bool {
+					return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+				}) || len(name) > 255 || !strings.EqualFold(filepath.Ext(name), ".gguf") ||
+				strings.ContainsAny(name, "/\\\r\n\x00") {
+				return errors.New("model aliases require lowercase alias=filename.gguf bindings")
+			}
+			if _, exists := aliases[alias]; exists {
+				return fmt.Errorf("duplicate model alias %q", alias)
+			}
+			if len(aliases) == 128 {
+				return errors.New("at most 128 model aliases are supported")
+			}
+			aliases[alias] = name
 		}
 	}
-	return false
+	m.mu.Lock()
+	m.modelAliases = aliases
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) hasLoadedModelLocked(name string) bool {
+	return m.engine != nil && name == m.current || m.residents[name] != nil
+}
+
+func (m *Manager) resolveLoadedModel(name string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hasLoadedModelLocked(name) {
+		return name, true
+	}
+	canonical, ok := m.modelAliases[name]
+	return canonical, ok && m.hasLoadedModelLocked(canonical)
+}
+
+func (m *Manager) HasModel(name string) bool {
+	_, ok := m.resolveLoadedModel(name)
+	return ok
+}
+
+func (m *Manager) modelIDs(aliases bool) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	names := make([]string, 0, 1+len(m.residents))
+	if m.engine != nil {
+		names = append(names, m.current)
+	}
+	for name := range m.residents {
+		names = append(names, name)
+	}
+	if aliases {
+		for alias, name := range m.modelAliases {
+			if m.hasLoadedModelLocked(name) && !m.hasLoadedModelLocked(alias) {
+				names = append(names, alias)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 func (m *Manager) UnloadModel(name string) {
 	m.poolMu.Lock()

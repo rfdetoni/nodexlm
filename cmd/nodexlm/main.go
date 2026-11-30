@@ -70,6 +70,8 @@ func run(args []string) error {
 		return nil
 	case "doctor":
 		return doctor(args[1:])
+	case "healthcheck":
+		return healthcheck(args[1:])
 	case "runtimes":
 		return runtimesCommand(args[1:])
 	case "benchmark":
@@ -122,6 +124,7 @@ const usage = `NodexLM — privacy-first distributed local inference
 
   nodexlm runtimes provision --engine llamafile # install pinned runtime for current platform
   nodexlm doctor [--json]            # diagnose local configuration and runtime
+  nodexlm healthcheck [--addr ADDR] # probe the loopback Host readiness endpoint
   nodexlm benchmark run --model model.gguf --profile standard --output report.json
   nodexlm benchmark compare --baseline old.json --current new.json
   nodexlm bench --node NODE_ID       # benchmark an idle authenticated Guest tunnel
@@ -204,6 +207,7 @@ func serve(args []string) error {
 	webAddr := f.String("web-addr", "127.0.0.1:8787", "loopback HTTP web management listener; off to disable")
 	debug := f.Bool("debug", false, "log Host events and native llama.cpp output to a private rotating file")
 	modelDir := f.String("model-dir", "", "directory containing managed GGUF models")
+	modelAliases := f.String("model-aliases", os.Getenv("NODEXLM_MODEL_ALIASES"), "comma-separated alias=filename.gguf bindings")
 	rpcTransport := f.String("rpc-transport", "auto", "local RPC transport: auto, unix, tcp")
 	llamaBin := f.String("llama-bin", "llama-server", "llama-server executable used by Web UI")
 	rpcExclude := f.String("rpc-exclude-ids", "", "comma-separated full Guest IDs to temporarily exclude from RPC model placement (does not revoke pairing)")
@@ -325,6 +329,9 @@ func serve(args []string) error {
 			return err
 		}
 		defer manager.Close()
+		if err := manager.SetModelAliases(*modelAliases); err != nil {
+			return err
+		}
 		manager.SetRPCStatsProvider(s.RPCStats)
 		s.SetRPCMicrobenchCallbacks(manager.AutoMicrobench, manager.CancelRPCMicrobench)
 		rpcGuests := func(trellis bool) []dashboard.RPCGuest {
@@ -348,9 +355,7 @@ func serve(args []string) error {
 					if (profile.Platform == "android" || os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") != "1") && slices.Contains(profile.Runtime.RPCDevices, "gpu") {
 						continue
 					}
-					if profile.Runtime.RPCSourceCommit != llamaruntime.TrellisSourceCommit ||
-						profile.Runtime.RPCProtocolMajor != 10 || profile.Runtime.RPCProtocolMinor != 0 ||
-						profile.Runtime.RPCProtocolPatch != 3 || strings.HasPrefix(endpoint, "unix:") {
+					if !compatibleTrellisRPC(profile.Runtime) || strings.HasPrefix(endpoint, "unix:") {
 						continue
 					}
 				} else if !compatibleStockRPC(profile.Runtime, protocol.ValidBuildCommit(buildCommit)) {
@@ -955,7 +960,10 @@ func chat(args []string) error {
 		return err
 	}
 	request := protocol.ChatRequest{Model: *model, Messages: []protocol.Message{{Role: "user", Content: content}}, MaxTokens: 512, TargetNode: *target}
-	c, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// This client belongs to this invocation. Retain the dial timeout while
+	// giving the runtime time to perform prefill before sending headers.
+	cli.HTTP.Transport.(*http.Transport).ResponseHeaderTimeout = 0
+	c, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	var out struct {
 		Choices []struct {
@@ -1293,14 +1301,13 @@ func rpcNodeOnce(args []string) error {
 		profile.Runtime.ReconnectFailures = cli.ReconnectFailures.Load()
 		profile.Runtime.Version = llamaruntime.Version
 		if *bin == "" {
-			major, minor := llamaruntime.RPCProtocolVersion()
-			profile.Runtime.RPCProtocolMajor = int(major)
-			profile.Runtime.RPCProtocolMinor = int(minor)
-			profile.Runtime.RPCProtocolPatch = int(llamaruntime.RPCProtocolPatch())
+			wire := llamaruntime.RPCWireVersion(trellis)
+			profile.Runtime.RPCProtocolMajor = int(wire[0])
+			profile.Runtime.RPCProtocolMinor = int(wire[1])
+			profile.Runtime.RPCProtocolPatch = int(wire[2])
 			profile.Runtime.RPCSourceCommit = llamaruntime.SourceCommit
 			if trellis {
 				profile.Runtime.Version = llamaruntime.TrellisRPCRelease
-				profile.Runtime.RPCProtocolMajor, profile.Runtime.RPCProtocolMinor, profile.Runtime.RPCProtocolPatch = 10, 0, 3
 				profile.Runtime.RPCSourceCommit = llamaruntime.TrellisSourceCommit
 			}
 		}

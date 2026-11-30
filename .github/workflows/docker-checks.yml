@@ -1,6 +1,8 @@
 name: Docker Host validation
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['Dockerfile', 'compose.yaml', '.github/workflows/docker-checks.yml']
   push:
     branches: [main]
     paths: ['Dockerfile', 'compose.yaml', '.github/workflows/docker-checks.yml']
@@ -39,6 +41,9 @@ jobs:
                       time.sleep(.25)
               raise AssertionError('Container management API did not become ready')
           key,first=ready()
+          subprocess.run(['docker','exec','nodexlm-test','nodexlm','healthcheck'],check=True)
+          with urllib.request.urlopen(base+'/healthz',timeout=3) as response:
+              assert json.load(response)=={'status':'ok'}
           assert 'runtime' in first and 'settings' in first
           identity=subprocess.check_output(['docker','exec','nodexlm-test','id','-u'],text=True).strip()
           assert identity=='10001','Container must run without root'

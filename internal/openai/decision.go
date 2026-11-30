@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // decisions preserves System One's own request and response format. It is not
@@ -51,14 +50,8 @@ func (h *Handler) decisions(w http.ResponseWriter, r *http.Request) {
 		Error(w, 413, "Decision request is too large", "", "request_too_large")
 		return
 	}
-	timeout := 4 * time.Minute
-	if h.Timeout != nil && !strings.HasPrefix(model, "ollaya/") {
-		timeout = h.Timeout(model)
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
 	written := false
-	err = h.Decision(ctx, model, "/v1/systemone", raw, func(status int, headers http.Header, source io.Reader) error {
+	err = h.Decision(r.Context(), model, "/v1/systemone", raw, func(status int, headers http.Header, source io.Reader) error {
 		limit := int64(16 << 20)
 		if status < 200 || status >= 300 {
 			limit = 1 << 20

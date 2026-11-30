@@ -14,11 +14,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	rpcTunnelCapacity     = 8
+	rpcTunnelWait         = 8 * time.Second
+	rpcTunnelReplyTimeout = 5 * time.Second
 )
 
 // idleTunnel owns its idle reader until a Host-side RPC connection claims it.
@@ -33,6 +38,7 @@ type relay struct {
 	nodeID                string
 	trellis               bool
 	listener              net.Listener
+	socketDir             string
 	waiting               []*idleTunnel
 	ready                 chan struct{}
 	closed                chan struct{}
@@ -53,29 +59,23 @@ type relay struct {
 	epoch                 uint64
 	peers                 map[net.Conn]struct{}
 	sessions              map[uint64]*rpcProgress
-	stalledSessions       atomic.Uint64
+	stalledSessions       uint64
+	recentStalls          [rpcTunnelCapacity]uint64
 }
 
 var relayEpoch atomic.Uint64
 
 type Hub struct {
-	mu         sync.Mutex
-	nodes      map[string]*relay
-	closed     bool
-	unix       bool
-	socketDirs []string
+	mu     sync.Mutex
+	nodes  map[string]*relay
+	closed bool
+	unix   bool
 }
 
 func NewHub() *Hub { return &Hub{nodes: make(map[string]*relay)} }
 
-// ServeTunnel must only be called after checking the Guest's node credential.
-// HTTP/1.1 CONNECT is hijacked so the TLS connection becomes a raw binary path.
-func (h *Hub) ServeTunnel(w http.ResponseWriter, r *http.Request, nodeID string) {
-	h.ServeRuntimeTunnel(w, r, nodeID, false)
-}
-
-// Trellis uses TCP native relays and negotiated compression by default.
-// The authenticated coordinator determines the runtime before registration.
+// ServeRuntimeTunnel transfers a connection to the relay after the
+// coordinator authenticates the Guest and selects its native runtime.
 func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID string, trellis bool) {
 	if r.Method != http.MethodConnect {
 		http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
@@ -96,14 +96,12 @@ func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID 
 	if item == nil {
 		var ln net.Listener
 		var err error
+		var dir string
 		if h.unix && !trellis {
-			var dir string
 			dir, err = os.MkdirTemp("", "nodexlm-relay-")
 			if err == nil {
 				ln, err = net.Listen("unix", filepath.Join(dir, "rpc.sock"))
-				if err == nil {
-					h.socketDirs = append(h.socketDirs, dir)
-				} else {
+				if err != nil {
 					_ = os.RemoveAll(dir)
 				}
 			}
@@ -115,16 +113,16 @@ func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID 
 			http.Error(w, "local RPC relay unavailable", 503)
 			return
 		}
-		item = &relay{nodeID: nodeID, trellis: trellis, epoch: relayEpoch.Add(1), listener: ln, waiting: make([]*idleTunnel, 0, 8), ready: make(chan struct{}, 1), closed: make(chan struct{}), peers: make(map[net.Conn]struct{})}
+		item = &relay{nodeID: nodeID, trellis: trellis, epoch: relayEpoch.Add(1), listener: ln, socketDir: dir, waiting: make([]*idleTunnel, 0, rpcTunnelCapacity), ready: make(chan struct{}, 1), closed: make(chan struct{}), peers: make(map[net.Conn]struct{})}
 		h.nodes[nodeID] = item
 		go item.accept()
 	}
 	h.mu.Unlock()
 	item.mu.Lock()
-	if item.available >= 8 {
+	if item.available >= rpcTunnelCapacity {
 		item.rejected++
 		item.mu.Unlock()
-		slog.Warn("RPC tunnel capacity reached", "node", nodeID, "capacity", 8)
+		slog.Warn("RPC tunnel capacity reached", "node", nodeID, "capacity", rpcTunnelCapacity)
 		http.Error(w, "RPC tunnel capacity reached", 503)
 		return
 	}
@@ -140,9 +138,12 @@ func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID 
 	// heartbeat or another tunnel from the same Guest.
 	configureTunnelKeepAlive(conn)
 	conn = negotiateTunnel(conn, r.Header.Get("X-Nodex-RPC-Capabilities"))
-	item.track(conn)
+	if !item.track(conn) {
+		_ = conn.Close()
+		return
+	}
 	_ = conn.SetDeadline(time.Time{})
-	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetWriteDeadline(time.Now().Add(rpcTunnelReplyTimeout))
 	// The buffered writer owns HTTP headers; do not pass the socket to ggml until
 	// the relay sends a one-byte ready signal when a local RPC connection arrives.
 	if _, err = buf.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
@@ -209,10 +210,17 @@ func (r *relay) enqueue(t *idleTunnel) bool {
 	return true
 }
 func (r *relay) decrement() { r.mu.Lock(); r.available--; r.mu.Unlock() }
-func (r *relay) track(conn net.Conn) {
+func (r *relay) track(conn net.Conn) bool {
 	r.mu.Lock()
-	r.peers[conn] = struct{}{}
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	select {
+	case <-r.closed:
+		r.available--
+		return false
+	default:
+		r.peers[conn] = struct{}{}
+		return true
+	}
 }
 func (r *relay) finish(conn net.Conn) {
 	r.mu.Lock()
@@ -270,15 +278,23 @@ func (r *relay) takeIdle() net.Conn {
 	return pending.conn
 }
 func (r *relay) accept() {
+	slots := make(chan struct{}, rpcTunnelCapacity)
 	for {
 		upstream, err := r.listener.Accept()
 		if err != nil {
 			return
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			_ = upstream.Close()
+			continue
+		}
 		go func() {
+			defer func() { <-slots }()
 			// A worker that is not connected must never stall model load indefinitely.
 			var guest net.Conn
-			timeout := time.NewTimer(8 * time.Second)
+			timeout := time.NewTimer(rpcTunnelWait)
 			defer timeout.Stop()
 			// Idle clients that disconnected are reclaimed before capacity
 			// checks; wake promptly when a healthy Guest reconnects.
@@ -294,7 +310,7 @@ func (r *relay) accept() {
 					r.timeouts++
 					r.mu.Unlock()
 					slog.Warn("RPC relay timed out waiting for an idle Guest tunnel",
-						"endpoint", relayAddress(r.listener),
+						"guest_id", r.nodeID,
 						"connected_tunnels", r.count(), "idle_tunnels", r.idleCount())
 					_ = upstream.Close()
 					return
@@ -318,7 +334,7 @@ func (r *relay) accept() {
 			if marker == compressedNativeMarker {
 				stream = &framedConn{Conn: guest, stats: r}
 			}
-			r.bridge(upstream, stream)
+			bridgeTracked(upstream, stream, r)
 			r.finish(guest)
 		}()
 	}
@@ -365,8 +381,6 @@ func (w relayWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (r *relay) bridge(host, guest net.Conn) { bridgeTracked(host, guest, r) }
-
 // Bridge only forwards native GGML bytes; reuse bounded buffers so repeated
 // tensor transfers do not allocate a new 32 KiB buffer per direction.
 // Guest-side forwarding has no Host relay to measure.
@@ -374,19 +388,23 @@ func bridge(a, b net.Conn) { bridgeTracked(a, b, nil) }
 
 func bridgeTracked(a, b net.Conn, stats *relay) {
 	var once sync.Once
-	closeBoth := func() { once.Do(func() { _ = a.Close(); _ = b.Close() }) }
 	var progress *rpcProgress
-	var ticks <-chan time.Time
-	limit := rpcResponseTimeout()
+	var limit time.Duration
+	var id uint64
+	var changes <-chan struct{}
 	if stats != nil {
-		var id uint64
-		id, progress = stats.beginSession()
-		defer stats.endSession(id)
-		if limit > 0 {
-			ticker := time.NewTicker(min(limit/4, 2*time.Second))
-			defer ticker.Stop()
-			ticks = ticker.C
-		}
+		limit = rpcResponseTimeout()
+		id, progress = stats.beginSession(limit > 0)
+		changes = progress.changed
+	}
+	closeBoth := func(stalled bool) {
+		once.Do(func() {
+			if stats != nil {
+				stats.endSession(id, stalled)
+			}
+			_ = a.Close()
+			_ = b.Close()
+		})
 	}
 	done := make(chan struct{}, 2)
 	pump := func(dst, src net.Conn, toGuest bool) {
@@ -398,37 +416,46 @@ func bridgeTracked(a, b net.Conn, stats *relay) {
 		}
 		_, _ = io.CopyBuffer(out, src, *buffer)
 		rpcCopyBuffers.Put(buffer)
-		closeBoth()
+		closeBoth(false)
 		done <- struct{}{}
 	}
 	go pump(a, b, false) // Guest -> Host
 	go pump(b, a, true)  // Host -> Guest, including tensor uploads
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var deadline <-chan time.Time
 	for {
 		select {
 		case <-done:
 			<-done
 			return
-		case now := <-ticks:
-			if progress.stallAge(now) >= limit {
-				stats.stalledSessions.Add(1)
-				slog.Warn("RPC response watchdog expired", "guest_id", stats.nodeID, "timeout", limit)
-				closeBoth()
-				ticks = nil
+		case <-changes:
+		case <-deadline:
+		}
+		age, waiting := progress.stallAge(time.Now())
+		switch {
+		case !waiting:
+			if timer != nil {
+				timer.Stop()
 			}
+			deadline = nil
+		case age >= limit:
+			closeBoth(true)
+			slog.Warn("RPC response watchdog expired", "guest_id", stats.nodeID, "timeout", limit)
+			changes, deadline = nil, nil
+		default:
+			if timer == nil {
+				timer = time.NewTimer(limit - age)
+			} else {
+				timer.Reset(limit - age)
+			}
+			deadline = timer.C
 		}
 	}
-}
-func (h *Hub) Endpoints() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := []string{}
-	for _, r := range h.nodes {
-		if r.count() > 0 {
-			out = append(out, relayAddress(r.listener))
-		}
-	}
-	sort.Strings(out)
-	return out
 }
 func (h *Hub) ReadyNodes() map[string]string {
 	h.mu.Lock()
@@ -472,6 +499,9 @@ func (h *Hub) Remove(id string) {
 			r.finish(c)
 		}
 		_ = r.listener.Close()
+		if r.socketDir != "" {
+			_ = os.RemoveAll(r.socketDir)
+		}
 	}
 }
 func (h *Hub) Close() {
@@ -481,7 +511,6 @@ func (h *Hub) Close() {
 		return
 	}
 	h.closed = true
-	dirs := append([]string(nil), h.socketDirs...)
 	ids := make([]string, 0, len(h.nodes))
 	for id := range h.nodes {
 		ids = append(ids, id)
@@ -489,9 +518,6 @@ func (h *Hub) Close() {
 	h.mu.Unlock()
 	for _, id := range ids {
 		h.Remove(id)
-	}
-	for _, dir := range dirs {
-		_ = os.RemoveAll(dir)
 	}
 }
 

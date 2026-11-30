@@ -39,11 +39,9 @@ func MicrobenchTrellis(ctx context.Context, endpoint string) (Microbenchmark, er
 func microbenchRuntime(ctx context.Context, endpoint string, trellis bool) (Microbenchmark, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	major, minor := llamaruntime.RPCProtocolVersion()
-	version := [3]byte{major, minor, llamaruntime.RPCProtocolPatch()}
+	version := llamaruntime.RPCWireVersion(trellis)
 	result := Microbenchmark{Source: "auto", Runtime: "stock"}
 	if trellis {
-		version = [3]byte{10, 0, 3}
 		result.Runtime = "trellis"
 	}
 	_, err := withRPCProbeVersion(ctx, endpoint, 30*time.Second, version, func(conn net.Conn, count uint32) error {

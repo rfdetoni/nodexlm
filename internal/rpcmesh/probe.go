@@ -80,15 +80,14 @@ func probeNativeRPC(ctx context.Context, endpoint string, verifyTensor bool) (ui
 }
 
 func withRPCProbe(ctx context.Context, endpoint string, timeout time.Duration, run func(net.Conn, uint32) error) (uint32, error) {
-	major, minor := llamaruntime.RPCProtocolVersion()
-	return withRPCProbeVersion(ctx, endpoint, timeout, [3]byte{major, minor, llamaruntime.RPCProtocolPatch()}, run)
+	return withRPCProbeVersion(ctx, endpoint, timeout, llamaruntime.RPCWireVersion(false), run)
 }
 
 // ProbeTrellisHello is deliberately separate from stock tensor probes. The
-// pinned fork has a distinct operation enum (10.0.3), so a stock probe must
+// pinned fork has a distinct wire ABI (10.0.3), so a stock probe must
 // never accept it or send stock tensor descriptors to it.
 func ProbeTrellisHello(ctx context.Context, endpoint string) (uint32, error) {
-	return withRPCProbeVersion(ctx, endpoint, 6*time.Second, [3]byte{10, 0, 3}, func(_ net.Conn, _ uint32) error {
+	return withRPCProbeVersion(ctx, endpoint, 6*time.Second, llamaruntime.RPCWireVersion(true), func(_ net.Conn, _ uint32) error {
 		return ctx.Err()
 	})
 }
@@ -97,7 +96,7 @@ func ProbeTrellisHello(ctx context.Context, endpoint string) (uint32, error) {
 // through the authenticated native worker, not just the F32 wire format.
 // This is a transport test, not proof of graph/kernel correctness.
 func ProbeTrellisTensorUpload(ctx context.Context, endpoint string, expectedDevices ...uint64) (uint32, error) {
-	return withRPCProbeVersion(ctx, endpoint, 20*time.Second, [3]byte{10, 0, 3}, func(conn net.Conn, count uint32) error {
+	return withRPCProbeVersion(ctx, endpoint, 20*time.Second, llamaruntime.RPCWireVersion(true), func(conn net.Conn, count uint32) error {
 		if len(expectedDevices) != 0 && len(expectedDevices) != int(count) {
 			return fmt.Errorf("Trellis device count %d does not match planned %d", count, len(expectedDevices))
 		}

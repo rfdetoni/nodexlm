@@ -176,30 +176,6 @@ func TestAsyncLoadDoesNotBlockStatusAndReportsError(t *testing.T) {
 	}
 }
 
-func TestInferenceTimeoutFollowsDistributedSetting(t *testing.T) {
-	_, m := newTestUI(t)
-	if got := m.inferenceTimeout(""); got != 4*time.Minute {
-		t.Fatalf("local inference timeout = %v", got)
-	}
-	s := Settings{Threads: 2, ContextTokens: 2048, GPULayers: "auto", Distributed: true}
-	if err := m.Update(s); err != nil {
-		t.Fatal(err)
-	}
-	if got := m.inferenceTimeout(""); got != 4*time.Minute {
-		t.Fatalf("saved distribution preference must not extend local timeout: %v", got)
-	}
-	m.mu.Lock()
-	m.engine = &local.Managed{RPCServers: []string{"127.0.0.1:50052"}}
-	m.current = "remote.gguf"
-	m.mu.Unlock()
-	if got := m.inferenceTimeout("remote.gguf"); got != 20*time.Minute {
-		t.Fatalf("active distributed timeout = %v", got)
-	}
-	if got := m.inferenceTimeout("resident.gguf"); got != 4*time.Minute {
-		t.Fatalf("local resident timeout = %v", got)
-	}
-}
-
 func TestAdminAndInferenceCredentialsStaySeparated(t *testing.T) {
 	dir := t.TempDir()
 	m, err := NewManager(dir, filepath.Join(dir, "models"), "llama-server")
@@ -353,5 +329,36 @@ func TestRestrictedOpenAIKeyCannotAccessAdminOrHandoffOrCacheRoutes(t *testing.T
 		if code != http.StatusUnauthorized && code != http.StatusForbidden {
 			t.Fatalf("%s %s with restricted OpenAI key: got %d, want 401/403", tc.method, tc.path, code)
 		}
+	}
+}
+
+func TestLoadedModelAliasesShareInferenceAuthorization(t *testing.T) {
+	h, manager := newTestUI(t)
+	secret := strings.Repeat("a", 64)
+	if err := manager.SetModelAliases("text=model.gguf,other=missing.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SetModelAliases("text=model.gguf,text=missing.gguf"); err == nil {
+		t.Fatal("accepted a conflicting alias")
+	}
+	manager.mu.Lock()
+	manager.current = "model.gguf"
+	manager.engine = &local.Managed{}
+	manager.mu.Unlock()
+	for _, check := range []struct {
+		path, token string
+		want        int
+	}{
+		{"/v1/models/text", secret, 200},
+		{"/v1/models/model.gguf", secret, 200},
+		{"/v1/models/other", secret, 404},
+		{"/v1/models/text", "", 401},
+	} {
+		if got := req(h, http.MethodGet, check.path, check.token, "", nil); got.Code != check.want {
+			t.Fatalf("%s: want %d, got %d %s", check.path, check.want, got.Code, got.Body.String())
+		}
+	}
+	if got, ok := manager.resolveLoadedModel("text"); !ok || got != "model.gguf" {
+		t.Fatalf("alias did not resolve to the exact loaded name: %q %t", got, ok)
 	}
 }

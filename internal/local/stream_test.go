@@ -70,7 +70,7 @@ func TestStreamValidatesEveryEventAndPreservesMultiline(t *testing.T) {
 		frames = append(frames, frame)
 		return nil
 	})
-	if err == nil || len(frames) != 2 || string(frames[0]) != "data: {\"choices\":\n[]}\n\n" || string(frames[1]) != "data: {}\n\n" {
+	if err == nil || len(frames) != 2 || string(frames[0]) != "data: {\"choices\":[]}\n\n" || string(frames[1]) != "data: {}\n\n" {
 		t.Fatalf("unexpected stream frames %q, err %v", frames, err)
 	}
 }

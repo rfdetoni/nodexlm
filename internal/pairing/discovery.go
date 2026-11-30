@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/url"
 	"sort"
@@ -248,5 +247,3 @@ func SourceIP(remoteAddr string) net.IP {
 	}
 	return net.ParseIP(strings.Trim(host, "[]"))
 }
-
-func ListenAddress(host string, port int) string { return fmt.Sprintf("%s:%d", host, port) }

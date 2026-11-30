@@ -67,7 +67,10 @@ func New(manager *Manager, cluster *coordinator.Server, adminToken string) *Dash
 }
 func (d *Dashboard) Handler() http.Handler {
 	mux := http.NewServeMux()
-	openAI := &compat.Handler{Forward: d.Manager.openAI, Decision: d.decide, Target: d.chat, Models: d.Manager.LoadedModels, Observe: d.Manager.recordInference, Timeout: d.Manager.inferenceTimeout, Vision: d.Manager.HasVision}
+	cluster := d.Cluster.Handler()
+	mux.Handle("GET /healthz", cluster)
+	mux.Handle("GET /readyz", cluster)
+	openAI := &compat.Handler{Forward: d.Manager.openAI, Decision: d.decide, Target: d.chat, Models: func() []string { return d.Manager.modelIDs(true) }, ResolveModel: d.Manager.resolveLoadedModel, Observe: d.Manager.recordInference, Vision: d.Manager.HasVision}
 	inferenceAPI := d.inference(openAI.ServeHTTP)
 	mux.HandleFunc("GET /metrics", d.api(func(w http.ResponseWriter, r *http.Request) { d.Cluster.WriteMetrics(w); d.Manager.WriteMetrics(w) }))
 	mux.HandleFunc("POST /api/bench/rpc-device/{id}", d.api(func(w http.ResponseWriter, r *http.Request) {
@@ -397,7 +400,7 @@ func (d *Dashboard) Handler() http.Handler {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/models" && r.URL.Path != "/v1/chat/completions" {
-			d.Cluster.Handler().ServeHTTP(w, r)
+			cluster.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)

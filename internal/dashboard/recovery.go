@@ -3,11 +3,11 @@ package dashboard
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"time"
 
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
 )
 
@@ -103,7 +103,8 @@ func (m *Manager) recoverPrimary(ctx context.Context, model string) error {
 		return nil
 	}
 	lost := func() bool {
-		return engine.NativeUnhealthy() || (len(engine.RPCServers) > 0 && (engine.ProcessExited() || (provider != nil && len(lostRPCGuests(nodes, baseline, provider(), true)) > 0)))
+		return engine.NativeUnhealthy() || engine.ProcessExited() ||
+			(len(engine.RPCServers) > 0 && provider != nil && len(lostRPCGuests(nodes, baseline, provider(), true)) > 0)
 	}
 	if !lost() {
 		return nil
@@ -126,9 +127,37 @@ func (m *Manager) recoverPrimary(ctx context.Context, model string) error {
 
 type rpcGuestLostError struct {
 	guests []string
+	stall  bool
 }
 
-func (e *rpcGuestLostError) Error() string { return fmt.Sprintf("guest_lost: %v", e.guests) }
+func (e *rpcGuestLostError) Error() string { return e.Unwrap().Error() }
+func (e *rpcGuestLostError) Unwrap() error {
+	if e.stall {
+		return protocol.ErrNativeStalled
+	}
+	return protocol.ErrGuestLost
+}
+
+func rpcGenerationFailure(nodes []string, baseline, snapshot map[string]rpcmesh.TunnelStats) *rpcGuestLostError {
+	lost := lostRPCGuests(nodes, baseline, snapshot, true)
+	if len(lost) == 0 {
+		return nil
+	}
+	failure := &rpcGuestLostError{guests: lost}
+	for _, id := range lost {
+		old, current := baseline[id], snapshot[id]
+		if old.Epoch != current.Epoch {
+			continue
+		}
+		for _, session := range old.NativeSessions {
+			if session != 0 && slices.Contains(current.RecentStalls[:], session) {
+				failure.stall = true
+				return failure
+			}
+		}
+	}
+	return failure
+}
 
 // Only confirmed relay loss can cancel a generation. A slow Guest or a long
 // prefill is not a failure. No response is replayed after cancellation.
@@ -144,8 +173,8 @@ func watchRPCGeneration(ctx context.Context, nodes []string, baseline map[string
 			case <-watched.Done():
 				return
 			case <-ticker.C:
-				if lost := lostRPCGuests(nodes, baseline, provider(), true); len(lost) > 0 {
-					cancel(&rpcGuestLostError{guests: lost})
+				if failure := rpcGenerationFailure(nodes, baseline, provider()); failure != nil {
+					cancel(failure)
 					return
 				}
 			}

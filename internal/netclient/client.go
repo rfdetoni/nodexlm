@@ -54,7 +54,12 @@ func New(base, token, nodeID string) (*Client, error) {
 	}
 	dial := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	t := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dial.DialContext, MaxIdleConns: 4, MaxIdleConnsPerHost: 2, IdleConnTimeout: 60 * time.Second, ResponseHeaderTimeout: 35 * time.Second, ForceAttemptHTTP2: true}
-	return &Client{Base: strings.TrimRight(base, "/"), Token: token, NodeID: nodeID, HTTP: &http.Client{Transport: t}}, nil
+	return &Client{Base: strings.TrimRight(base, "/"), Token: token, NodeID: nodeID, HTTP: &http.Client{
+		Transport: t,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}, nil
 }
 func (c *Client) Request(ctx context.Context, method, path string, input, output any) (int, error) {
 	var body io.Reader
@@ -106,6 +111,9 @@ func (c *Client) UseRoots(pool *x509.CertPool) error {
 // InsecureSkipVerify disables default verification exclusively because the
 // certificate is verified in VerifyConnection against the pre-authenticated pin.
 func (c *Client) UsePinnedCertificate(hexDigest string) error {
+	if !strings.HasPrefix(c.Base, "https://") {
+		return errors.New("certificate pinning requires HTTPS")
+	}
 	expected, err := hex.DecodeString(hexDigest)
 	if err != nil || len(expected) != sha256.Size {
 		return errors.New("invalid coordinator certificate pin")

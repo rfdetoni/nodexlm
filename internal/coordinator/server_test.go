@@ -228,3 +228,21 @@ func TestHeartbeatDrainingExcludesGuestFromAdmission(t *testing.T) {
 		t.Fatalf("legacy heartbeat must restore online status: %+v", devices)
 	}
 }
+
+func TestReadinessTracksDrainWithoutAffectingLiveness(t *testing.T) {
+	s, err := New(adminSecret, joinSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	if ready := call(t, h, "GET", "/readyz", "", "", nil); ready.Code != http.StatusOK {
+		t.Fatalf("empty Host should be ready: %d", ready.Code)
+	}
+	s.draining = true
+	if ready := call(t, h, "GET", "/readyz", "", "", nil); ready.Code != http.StatusServiceUnavailable {
+		t.Fatalf("draining Host accepted work: %d", ready.Code)
+	}
+	if live := call(t, h, "GET", "/healthz", "", "", nil); live.Code != http.StatusOK {
+		t.Fatalf("draining Host lost liveness: %d", live.Code)
+	}
+}

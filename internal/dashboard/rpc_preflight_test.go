@@ -12,7 +12,7 @@ import (
 
 func TestRPCPreflightDetectsMissingOrUnresponsiveGuest(t *testing.T) {
 	candidates := []clusterplan.Candidate{{ID: strings.Repeat("a", 64)}}
-	if err := preflightRPCGuests(context.Background(), candidates, nil); err == nil {
+	if err := preflightRPCGuestsRuntime(context.Background(), false, candidates, nil); err == nil {
 		t.Fatal("preflight accepted unmatched Guests and endpoints")
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -35,7 +35,7 @@ func TestRPCPreflightDetectsMissingOrUnresponsiveGuest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err = preflightRPCGuests(ctx, candidates, []string{listener.Addr().String()})
+	err = preflightRPCGuestsRuntime(ctx, false, candidates, []string{listener.Addr().String()})
 	if err == nil || time.Since(start) > time.Second {
 		t.Fatalf("preflight must fail promptly on unresponsive Guest: %v", err)
 	}

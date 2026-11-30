@@ -149,6 +149,7 @@ type Manager struct {
 	loadUploadPlan        *inferenceTopology
 	loadRPCBaseline       map[string]rpcmesh.TunnelStats
 	loadedRPCSessions     map[string]rpcmesh.TunnelStats
+	modelAliases          map[string]string
 	rpcStatsProvider      func() map[string]rpcmesh.TunnelStats
 	loadCancel            context.CancelFunc
 	loadCancelRequested   bool

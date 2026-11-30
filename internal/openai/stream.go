@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
-func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, path string, legacy bool, previousResponse string, completed func([]byte), observe func([]byte)) (result error) {
+func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, path string, legacy bool, previousResponse string, started *bool, completed func([]byte), observe func([]byte)) (result error) {
 	sequence := 0
 	defer func() {
 		if result != nil && path == "/v1/responses" {
@@ -28,6 +30,9 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 		if len(lines) == 0 {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var data []string
 		event := ""
 		for _, line := range lines {
@@ -39,19 +44,14 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 			}
 		}
 		payload := strings.Join(data, "\n")
+		rewrite := false
 		if payload != "" && payload != "[DONE]" {
 			if legacy {
 				payload = string(legacyChatResponse([]byte(payload), true))
-				rebuilt := []string{}
-				for _, line := range lines {
-					if !strings.HasPrefix(line, "data:") {
-						rebuilt = append(rebuilt, line)
-					}
-				}
-				lines = append(rebuilt, "data: "+payload)
+				rewrite = true
 			}
 			var item map[string]json.RawMessage
-			if json.Unmarshal([]byte(payload), &item) != nil {
+			if json.Unmarshal([]byte(payload), &item) != nil || item == nil {
 				return errors.New("Runtime returned an invalid SSE event")
 			}
 
@@ -63,13 +63,7 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 				item["response"] = normalized
 				encoded, _ := json.Marshal(item)
 				payload = string(encoded)
-				rebuilt := []string{}
-				for _, line := range lines {
-					if !strings.HasPrefix(line, "data:") {
-						rebuilt = append(rebuilt, line)
-					}
-				}
-				lines = append(rebuilt, "data: "+payload)
+				rewrite = true
 			}
 			var current int
 			if json.Unmarshal(item["sequence_number"], &current) == nil && current >= sequence {
@@ -92,14 +86,36 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 			}
 		}
 		if payload == "[DONE]" {
+			if path == "/v1/responses" {
+				return errors.New("Runtime sent [DONE] before a terminal Responses event")
+			}
 			terminal = true
+		}
+		if event == "error" {
+			terminal = true
+		}
+		if rewrite {
+			kept := lines[:0]
+			for _, line := range lines {
+				if !strings.HasPrefix(line, "data:") {
+					kept = append(kept, line)
+				}
+			}
+			for _, line := range strings.Split(payload, "\n") {
+				kept = append(kept, "data: "+line)
+			}
+			lines = kept
+		}
+		if !*started {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Accel-Buffering", "no")
+			*started = true
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if _, err := io.WriteString(w, strings.Join(lines, "\n")+"\n\n"); err != nil {
 			return err
 		}
 		lines = nil
-		size = 0
 		return http.NewResponseController(w).Flush()
 	}
 	for scanner.Scan() {
@@ -112,6 +128,7 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 			return errors.New("Runtime SSE event exceeded the size limit")
 		}
 		if line == "" {
+			size = 0
 			if err := send(); err != nil {
 				return err
 			}
@@ -124,11 +141,6 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 	}
 	if err := scanner.Err(); err != nil {
 		return err
-	}
-	if len(lines) > 0 {
-		if err := send(); err != nil {
-			return err
-		}
 	}
 	if !terminal {
 		return errors.New("Runtime stream ended before its terminal event")
@@ -144,18 +156,20 @@ type streamFailure struct {
 func (e *streamFailure) Error() string { return e.cause.Error() }
 func (e *streamFailure) Unwrap() error { return e.cause }
 func streamError(w http.ResponseWriter, path string, err error) error {
+	code, message := protocol.InferenceError(err)
 	var raw []byte
 	var e error
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if path == "/v1/responses" {
 		sequence := 0
 		var failure *streamFailure
 		if errors.As(err, &failure) {
 			sequence = failure.sequence
 		}
-		raw, _ = json.Marshal(map[string]any{"type": "error", "message": err.Error(), "code": "inference_error", "param": nil, "sequence_number": sequence})
+		raw, _ = json.Marshal(map[string]any{"type": "error", "message": message, "code": code, "param": nil, "sequence_number": sequence})
 		_, e = fmt.Fprintf(w, "event: error\ndata: %s\n\n", raw)
 	} else {
-		raw, _ = json.Marshal(map[string]any{"error": map[string]any{"message": err.Error(), "type": "server_error", "param": nil, "code": "inference_error"}})
+		raw, _ = json.Marshal(map[string]any{"error": map[string]any{"message": message, "type": "server_error", "param": nil, "code": code}})
 		_, e = fmt.Fprintf(w, "data: %s\n\n", raw)
 	}
 	_ = http.NewResponseController(w).Flush()

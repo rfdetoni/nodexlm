@@ -14,19 +14,6 @@ import (
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
 )
 
-// Use one bound for dashboard and OpenAI-compatible inference.
-func (m *Manager) inferenceTimeout(model string) time.Duration {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// A saved distribution preference is not the topology of the loaded
-	// process; speed placement may have selected Host-only instead.
-	if m.engine != nil && (model == "" || model == m.current) &&
-		len(m.engine.RPCServers) > 0 {
-		return 20 * time.Minute
-	}
-	return 4 * time.Minute
-}
-
 // Admission is cancellable and tied to the loaded engine generation.
 func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, generate func(context.Context, *local.Managed, protocol.ChatRequest) error, onTraffic ...func(*InferenceRPCTraffic)) error {
 	// Recover before emitting any response bytes. Never replay an interrupted
@@ -104,8 +91,13 @@ func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, 
 		err := generate(generationCtx, engine, req)
 		if err != nil {
 			var loss *rpcGuestLostError
-			if errors.As(context.Cause(generationCtx), &loss) {
-				err = loss
+			if !errors.As(context.Cause(generationCtx), &loss) {
+				loss = rpcGenerationFailure(nodes, watchBaseline, provider())
+			}
+			if loss != nil {
+				err = errors.Join(err, loss)
+			} else if engine.ProcessExited() {
+				err = errors.Join(err, protocol.ErrRuntimeUnhealthy)
 			}
 		}
 		if err == nil {
@@ -119,6 +111,9 @@ func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, 
 		return err
 	}
 	err := generate(generationCtx, engine, req)
+	if err != nil && engine.ProcessExited() {
+		err = errors.Join(err, protocol.ErrRuntimeUnhealthy)
+	}
 	m.recordGeneration(time.Since(start), err)
 	return err
 }
@@ -200,20 +195,16 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 		d.Cluster.QueueChat(w, r, req)
 		return
 	}
-	if !d.Manager.HasModel(req.Model) && current == "" {
-		failure(w, 409, errors.New("load a model on the Host first"))
+	canonical, loaded := d.Manager.resolveLoadedModel(req.Model)
+	if !loaded {
+		if current == "" {
+			failure(w, 409, errors.New("load a model on the Host first"))
+		} else {
+			failure(w, 404, errors.New("requested model is not loaded"))
+		}
 		return
 	}
-	if !d.Manager.HasModel(req.Model) {
-		failure(w, 404, errors.New("requested model is not loaded"))
-		return
-	}
-	// Distributed prefill/first-token latency can exceed the legacy
-	// 3-minute backend Client.Timeout. Bound the whole request at the
-	// API boundary, retaining prompt cancellation and a finite deadline.
-	limit := d.Manager.inferenceTimeout(req.Model)
-	ctx, cancel := context.WithTimeout(r.Context(), limit)
-	defer cancel()
+	req.Model = canonical
 	if req.Stream {
 		started := false
 		var traffic *InferenceRPCTraffic
@@ -230,7 +221,7 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 			}
 			return http.NewResponseController(w).Flush()
 		}
-		err := d.Manager.GenerateStream(ctx, req, func(frame []byte) error {
+		err := d.Manager.GenerateStream(r.Context(), req, func(frame []byte) error {
 			if r.URL.Path == "/api/chat" && bytes.Equal(bytes.TrimSpace(frame), []byte("data: [DONE]")) {
 				doneFrame = append([]byte(nil), frame...)
 				return nil
@@ -247,9 +238,9 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 				err = emit(doneFrame)
 			}
 		}
-		if err != nil && ctx.Err() == nil {
+		if err != nil && r.Context().Err() == nil {
 			if !started {
-				failure(w, 502, err)
+				writeChatError(w, err)
 			} else { // SSE errors are framed after headers have been sent.
 				writeStreamError(w, err)
 			}
@@ -257,12 +248,10 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := d.Manager.Complete(ctx, req)
+	raw, err := d.Manager.Complete(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			failure(w, http.StatusGatewayTimeout, fmt.Errorf("inference exceeded %s; check RPC Guest availability and /api/status rpc_transfer before retrying: %w", limit, err))
-		} else {
-			failure(w, 502, err)
+		if r.Context().Err() == nil {
+			writeChatError(w, err)
 		}
 		return
 	}
@@ -284,8 +273,15 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 
 }
 
+func writeChatError(w http.ResponseWriter, err error) {
+	code, message := protocol.InferenceError(err)
+	reply(w, http.StatusBadGateway, map[string]string{"error": message, "code": code})
+}
+
 func writeStreamError(w http.ResponseWriter, err error) {
-	raw, _ := json.Marshal(map[string]any{"error": map[string]string{"message": err.Error(), "type": "inference_error"}})
+	code, message := protocol.InferenceError(err)
+	raw, _ := json.Marshal(map[string]any{"error": map[string]string{"message": message, "type": "server_error", "code": code}})
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 	_ = http.NewResponseController(w).Flush()
 }

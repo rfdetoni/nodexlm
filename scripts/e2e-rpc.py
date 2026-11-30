@@ -41,6 +41,10 @@ def wait_for(check, seconds=30):
     raise AssertionError(f'Timed out: {last}')
 
 
+def log_tail(path, limit):
+    return re.sub(r'(?im)(PAIRING CODE:\s*)[A-Z0-9]{8}', r'\1[redacted]', path.read_text()[-limit:])
+
+
 def main():
     runtime = pathlib.Path(os.environ['NODEXLM_RPC_DIR']).resolve()
     model = pathlib.Path(os.environ['NODEXLM_TEST_MODEL']).resolve()
@@ -70,7 +74,9 @@ def main():
         try:
             host = subprocess.Popen([str(CLI),'host','--dir',str(host_dir),
                 '--addr',f'127.0.0.1:{lan_port}','--web-addr',f'127.0.0.1:{web_port}',
-                '--discovery-port',str(discovery_port),'--rpc-transport',os.environ.get('NODEXLM_TEST_RPC_TRANSPORT','auto'),'--llama-bin',str(runtime/'bin'/('llama-server.exe' if os.name=='nt' else 'llama-server'))],
+                '--discovery-port',str(discovery_port),'--rpc-transport',os.environ.get('NODEXLM_TEST_RPC_TRANSPORT','auto'),
+                '--model-aliases',f'e2e-text={model.name}',
+                '--llama-bin',str(runtime/'bin'/('llama-server.exe' if os.name=='nt' else 'llama-server'))],
                 env=env,stdout=log,stderr=log)
             processes.append(host)
             code = wait_for(lambda: re.search(r'PAIRING CODE: ([A-Z0-9]{8})',log_path.read_text()))[1]
@@ -189,9 +195,9 @@ def main():
                 except AssertionError as exc:
                     assert 'HTTP 409' in str(exc), exc
             listed = json.load(api('/v1/models',key=env['NODEXLM_API_KEY']))
-            assert listed['data'][0]['id'] == model.name
+            assert {record['id'] for record in listed['data']} == {model.name, 'e2e-text'}
             chunks = []
-            with api('/v1/chat/completions','POST',{'model':model.name,'messages':[
+            with api('/v1/chat/completions','POST',{'model':'e2e-text','messages':[
                     {'role':'user','content':'Once upon a time'}],'max_tokens':8,'stream':True},key=env['NODEXLM_API_KEY']) as stream:
                 assert stream.headers['Content-Type'].startswith('text/event-stream')
                 done = False
@@ -278,11 +284,27 @@ def main():
                 wait_for(loaded,120)
                 result=subprocess.run(['node',os.environ['NODEXLM_UI_CHECK'],base,token],timeout=90)
                 assert result.returncode==0,'Browser console verification failed'
+            if os.environ.get('NODEXLM_TEST_GUEST_FAILURE') == '1' and os.name != 'nt':
+                if not loaded():
+                    api('/api/load','POST',{}).close()
+                    wait_for(loaded,120)
+                snapshot=json.load(api('/api/cluster'))['rpc_stats']
+                failed_id=json.loads((guest_dir/'agent.json').read_text())['node']['node_id']
+                assert any(snapshot[failed_id]['native_sessions']),snapshot[failed_id]
+                guest.terminate()
+                guest.wait(timeout=15)
+                wait_for(lambda: not any(json.load(api('/api/cluster'))['rpc_stats'].get(failed_id,{}).get('native_sessions',[])),10)
+                recovered=json.load(api('/v1/chat/completions','POST',{'model':'e2e-text','messages':[
+                    {'role':'user','content':'Once upon a time'}],'max_tokens':8},key=env['NODEXLM_API_KEY']))
+                assert recovered['model']==model.name and recovered['choices'], recovered
+                recovered_topology=json.load(api('/api/inference/topology'))
+                assert all(n.get('node_id')!=failed_id for n in recovered_topology['nodes']),recovered_topology
+                print('PASS: confirmed native Guest session loss and recovery for the same model')
             print(f'PASS: {guest_count} Guests, pairing, TLS benchmark, native RPC, resident model pool, inference benchmark, SSE and restricted API key')
         except Exception:
-            print('Host log tail:', log_path.read_text()[-12000:])
+            print('Host log tail:', log_tail(log_path, 12000))
             for path in root.glob('guest*.log'):
-                print(path.name, path.read_text()[-6000:])
+                print(path.name, log_tail(path, 6000))
             raise
         finally:
             for process in reversed(processes):
@@ -301,8 +323,8 @@ def main():
             for guest_log in guest_logs:
                 guest_log.close()
             if any(p.returncode not in (0,-15) for p in processes):
-                print(log_path.read_text()[-12000:])
-                print((root/'guest.log').read_text()[-6000:])
+                print(log_tail(log_path, 12000))
+                print(log_tail(root/'guest.log', 6000))
 
 
 if __name__ == '__main__':

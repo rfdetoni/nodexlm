@@ -14,8 +14,8 @@ func TestRuntimeRevisionContract(t *testing.T) {
 	if _, err := hex.DecodeString(SourceCommit); err != nil {
 		t.Fatal(err)
 	}
-	if major, minor := RPCProtocolVersion(); major != 10 || minor != 0 {
-		t.Fatalf("unexpected native RPC version %d.%d", major, minor)
+	if wire := RPCWireVersion(false); wire != [3]byte{10, 0, 2} {
+		t.Fatalf("unexpected native RPC version %v", wire)
 	}
 	for target, digest := range revision.Published {
 		if len(digest) != 64 {

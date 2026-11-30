@@ -56,8 +56,8 @@ func serveSizedProbeRPC(conn net.Conn, corrupt, large bool) error {
 				return fmt.Errorf("HELLO size %d", len(data))
 			}
 			resp := make([]byte, 28)
-			resp[0], resp[1] = llamaruntime.RPCProtocolVersion()
-			resp[2] = llamaruntime.RPCProtocolPatch()
+			wire := llamaruntime.RPCWireVersion(false)
+			copy(resp[:3], wire[:])
 			if err := response(resp); err != nil {
 				return err
 			}

@@ -17,21 +17,21 @@ func (m *Managed) NativeUnhealthy() bool {
 	return m.unhealthy
 }
 
+const nativeProbeTimeout = 5 * time.Second
+
 func (m *Managed) watchNativeHealth(exit *nativeProcessExit, endpoint *Engine, path, backend string, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	failures := 0
 	for {
 		select {
 		case <-exit.done:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
-		// Hold the lock only for idle verification. A newly arriving request
-		// may wait at most five seconds; active serial/parallel generation is
-		// never probed or interrupted by the monitor.
 		if !m.mu.TryLock() {
 			failures = 0
+			timer.Reset(interval)
 			continue
 		}
 		if m.processExit != exit || m.endpoint != endpoint {
@@ -41,22 +41,37 @@ func (m *Managed) watchNativeHealth(exit *nativeProcessExit, endpoint *Engine, p
 		if m.activeRequests != 0 {
 			failures = 0
 			m.mu.Unlock()
+			timer.Reset(interval)
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		ready := nativeHealthReady(ctx, endpoint, path, backend)
+		sequence := m.requestSequence
+		probe, cancel := context.WithTimeout(context.Background(), nativeProbeTimeout)
+		m.idleProbe = cancel
+		m.mu.Unlock()
+
+		ready := nativeHealthReady(probe, endpoint, path, backend)
 		cancel()
-		if ready {
+
+		m.mu.Lock()
+		if m.processExit != exit || m.endpoint != endpoint {
+			m.mu.Unlock()
+			return
+		}
+		m.idleProbe = nil
+		if m.requestSequence != sequence || ready {
 			failures = 0
-			m.unhealthy = false
+			// A fenced endpoint stays fenced until the owner replaces it.
 		} else {
 			failures++
-			if failures >= 2 && !m.unhealthy {
+			if failures == 2 {
 				m.unhealthy = true
 				slog.Warn("Resident native runtime failed idle health checks; reload required", "backend", backend)
+				m.mu.Unlock()
+				return
 			}
 		}
 		m.mu.Unlock()
+		timer.Reset(interval)
 	}
 }
 

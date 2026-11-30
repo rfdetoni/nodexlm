@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,16 +67,18 @@ type Managed struct {
 	RPCTensorSplit string
 	// RPCLocalLayers keeps the first N transformer blocks on the host CPU;
 	// remaining blocks are placed on RPC devices using layer-split mode.
-	RPCLocalLayers int
-	started        *exec.Cmd
-	processExit    *nativeProcessExit
-	endpoint       *Engine
-	idleTimer      *time.Timer
-	systemInfo     string
-	runtimeRelease func()
-	nativeActivity atomic.Pointer[nativeTrace]
-	activeRequests int
-	unhealthy      bool
+	RPCLocalLayers  int
+	started         *exec.Cmd
+	processExit     *nativeProcessExit
+	endpoint        *Engine
+	idleTimer       *time.Timer
+	systemInfo      string
+	runtimeRelease  func()
+	nativeActivity  atomic.Pointer[nativeTrace]
+	activeRequests  int
+	requestSequence uint64
+	idleProbe       context.CancelFunc
+	unhealthy       bool
 }
 
 // nativeProcessExit ensures the child is reaped exactly once, even if it exits
@@ -141,11 +142,12 @@ func (m *Managed) SystemInfo() string {
 	return m.systemInfo
 }
 
-// Load starts a resident llama-server only when explicitly requested.
 // ProcessExited reports a confirmed native process exit, without polling
 // HTTP or restarting with an obsolete distributed topology.
 func (m *Managed) ProcessExited() bool {
-	m.mu.Lock()
+	if !m.mu.TryLock() {
+		return false
+	}
 	defer m.mu.Unlock()
 	if m.processExit == nil {
 		return false
@@ -158,6 +160,7 @@ func (m *Managed) ProcessExited() bool {
 	}
 }
 
+// Load starts a resident runtime when explicitly requested.
 func (m *Managed) Load(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -178,6 +181,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 		if m.processExit != nil {
 			select {
 			case <-m.processExit.done:
+				if m.KeepLoaded {
+					return protocol.ErrRuntimeUnhealthy
+				}
 				slog.Warn("Native inference process exited", "backend", EffectiveBackend(m.Backend),
 					"error", m.processExit.err)
 				m.started = nil
@@ -411,23 +417,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 		// Each /health probe has its own short deadline, independent of the
 		// potentially long distributed model load. A hung health response
 		// must not block the startup loop for minutes.
-		ready := func() bool {
-			checkCtx, stopCheck := context.WithTimeout(startup, 5*time.Second)
-			defer stopCheck()
-			req, reqErr := http.NewRequestWithContext(checkCtx, "GET", endpoint.BackendURL+launch.ReadyPath, nil)
-			if reqErr != nil {
-				return false
-			}
-			if launch.APIKey != "" {
-				req.Header.Set("Authorization", "Bearer "+launch.APIKey)
-			}
-			res, requestErr := endpoint.HTTP.Do(req)
-			if requestErr != nil {
-				return false
-			}
-			defer res.Body.Close()
-			return backendIsReady(EffectiveBackend(m.Backend), res)
-		}()
+		checkCtx, stopCheck := context.WithTimeout(startup, nativeProbeTimeout)
+		ready := nativeHealthReady(checkCtx, endpoint, launch.ReadyPath, EffectiveBackend(m.Backend))
+		stopCheck()
 		if ready {
 			if ollama != nil {
 				if err := ollama.load(startup, endpoint, nctx, threads); err != nil {
@@ -480,6 +472,13 @@ func (m *Managed) startupContext(ctx context.Context, timeout time.Duration) (co
 }
 
 func (m *Managed) stopLocked() {
+	if m.idleProbe != nil {
+		m.idleProbe()
+		m.idleProbe = nil
+	}
+	if m.endpoint != nil {
+		defer m.endpoint.HTTP.CloseIdleConnections()
+	}
 	m.nativeActivity.Store(nil)
 	m.unhealthy = false
 	if m.started != nil {

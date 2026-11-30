@@ -1,70 +1,148 @@
-# Cluster reliability and performance — execution backlog
+# Cluster hardening and performance
 
-Baseline: main 55bea10. One branch/PR, preserve mandatory checks and existing
-runtime pins. No physical performance claims until measured.
+Baseline for PR [#148](https://github.com/rfdetoni/nodexlm/pull/148) was
+`main@55bea10a7d70ae0d9c4800fa83fa9de80417aeef` and
+`feat/cluster-reliability-performance-hardening@4cfa93fb3a6eb4147e60799a7de6ac59231515c4`.
+All eight workflows completed successfully on the previous HEAD. The [checks there](https://github.com/rfdetoni/nodexlm/pull/148/checks)
+included CPU native E2E, Trellis CPU and Android CPU candidate build, Go, security,
+iOS build benchmark rendering, and a test-only Android APK. On that HEAD the Android UI compilation,
+Windows cross-build, OpenAI SDK acceptance, security fuzzing, permanent APK signing and Pages deploy
+had conditional skips. The Android cross-compiled Trellis artifact is a candidate.
 
-## First delivery (CI acceptance pending)
+## Tracker
 
-- PERF-01: coalesce framed writes, retain 64 KiB protocol; benchmark required.
-- PERF-03: byte-oriented SSE, validate every JSON event; no false DONE.
-- PERF-06: paired client idle pool only.
-- STAB-01 / EXTRA-01: TCP keepalive and per-write deadline; this detects
-  transport failure, not a native computation hang. No idle read deadline.
-- STAB-02: cancel an active distributed generation on observed relay loss.
-  No automatic retry or model change. Structured API code/epoch and explicit
-  idempotent retry are still pending.
-- STAB-06: log rotation; health endpoints, digest and service watchdog pending.
-- SEC-05: CORP header; global Origin and other headers already present.
-  Authentication throttling pending.
-- SEC-06: framed-read fuzz target with scheduled/manual fuzz; other parsers pending.
-- CI: benchmark rendering remains mandatory; Pages publication requires
-  repository variable NODEXLM_PUBLISH_BENCHMARKS=true and configured Pages.
+**Validated** means the stated code-level acceptance test ran. **Awaiting validation**
+means a remaining environment-specific gate applies. **Partial** means a concrete
+part of the requested behavior remains. **Blocked** names an external dependency.
+The stock bundle stays at source `171527522610996f5f0acf12334e185156ca8f44`
+(RPC 10.0.2). Trellis stays at `dc5521842f7991ceae73139f9d242d8f877e12d4`
+(RPC 10.0.3, experimental). Both pins were checked for HELLO framing,
+command numbering, reply order and one-way graph commands.
 
-## Remaining execution sequence
+| ID | State | Evidence and closure criterion |
+| --- | --- | --- |
+| STAB-01 | Partial | `internal/rpcmesh/session_watchdog.go` and `hub.go` track the oldest reply per session, ignore unrelated uploads, close both ends on expiry and leave idle sessions without an application timer. Rust enables TCP keepalive and bounds writes. Tests cover fragmentation, coalescence, EOF, replacement and graph fences. Network DROP timing and per-model session attribution across physical platforms still need validation. |
+| SEC-01 | Blocked | `internal/pairing/pairing.go` still uses the legacy commitment. Stable APK and desktop tag guards stay active. Select and review an interoperable, maintained PAKE implementation against the [SPAKE2](https://www.rfc-editor.org/rfc/rfc9382) or [OPAQUE](https://www.rfc-editor.org/rfc/rfc9807) requirements, migrate Go, Kotlin and iOS together, verify official vectors and commission independent protocol review before stable release. |
+| EXTRA-01 | Partial | `internal/local/native_health.go` fences idle endpoints after two failed readiness probes, with request admission cancelling any in-flight probe. Native process exit is checked at generation boundaries. The idle unit tests exercise both paths. Healthy HTTP with stuck GPU work can still require an explicit native compute signal. Add application-independent graph progress in both native pins and validate responsive-HTTP hangs on CPU/GPU/mobile. |
+| EXTRA-02 | Partial | Exact ABI lookup is shared by Go policy, probes, benchmark and Guest advertisement. `internal/coordinator/runtime_policy.go` fences on engine, release, revision, ABI or device-layout change. Keep experimental Trellis eligibility and preflight. Validate automatic stock→Trellis→stock, graph and tensor self-tests, and rollback on physical Android and GPU before promotion. |
+| STAB-02 | Partial | `internal/dashboard/recovery.go` and `internal/protocol/inference_error.go` surface `guest_lost`, `native_stalled` and `runtime_unhealthy`. Dashboard, CLI and OpenAI preserve codes after failure. OpenAI regressions cover a partial tool call and a failure before the first SSE event. An optional idempotent pre-output retry and physically interrupted decode still require acceptance. |
+| STAB-03 | Partial | Startup and idle checks share `nativeHealthReady`. Idle fencing has two consecutive failures, short probes and cancellation on activity. Recovery stays in the model manager. Verify restart backoff across repeated process crashes and tune an adaptive interval with data. |
+| PERF-02 | Partial | `internal/rpcmesh/compression.go` retains negotiated raw/deflate. TLS A/B data is below. Compare zstd against deflate on real tensor data and mobile CPU/energy before adding a codec or negotiating a new format. |
+| FALL-01 | Partial | `internal/dashboard/recovery.go` excludes failed Guests and reuses the model manager to recover the same model before a later generation. Those paths preserve explicit primary choices and avoid replay. Exercise memory-constrained subset/Host-only paths and explicit, streaming whole-model/external fallback. |
+| SEC-02 | Blocked | Stock POSIX uses private sockets when available. Windows loopback in `cmd/nodexlm/main.go` provides no per-process authentication. Requires a supported authenticated IPC or native protocol change, a pinned build and unprivileged same-user isolation testing on Windows. |
+| SEC-03 | Blocked | Existing pinned SHA-256 and runtime-integrity checks are in `internal/llamaruntime/runtime_integrity.go` and `trellis_integrity.go`. Release engineering needs an independently provisioned trust anchor and verified manifests, SBOM and attestations on all installers and runtime paths, including offline verification and staged rollback. |
+| SEC-04 | Partial | `internal/coordinator/authority.go` and handoff tests cover signed authority epochs and revocation. Certificate and credential rotation with signed continuity, bounded overlap and termination of old sessions still needs implementation across platforms. |
+| COMP-01 | Partial | `.github/workflows/trellis-runtime.yml` and the existing RPC candidate jobs pin and test native builds. Add scheduled upstream candidate rebases with patch replay, E2E, pinned perplexity and microbench before manual promotion. |
+| COMP-02 | Partial | `internal/local/runtime_registry.go` describes actual adapters and checks the loaded-model registry on external local workers. A measured per-platform availability/capability catalog shared by API and UI remains. |
+| EXTRA-03 | Partial | `internal/dashboard/memory_admission.go`, `hybrid_policy.go` and `internal/clusterplan` already use layer bytes and KV estimates. Close coverage for native scratch, PLE, shared VRAM and mixed-node OOM with hardware runs. |
+| EXTRA-04 | Partial | `internal/local/native_activity.go`, `internal/dashboard/benchmark_workloads.go` and relay counters expose wall time and traffic by direction, with measurement limits. Exclusive compute and native communication waits still need independent timing on each backend. |
+| EXTRA-05 | Partial | Go and Android Rust adapt compression per stream direction by observed savings. TLS microbench distinguishes compressed and raw frames. Traffic-class, CPU/decode-cost and thermal-aware policy still need measurements and validation. |
+| EXTRA-06 | Partial | `internal/dashboard/benchmark_placement.go` and `hybrid_policy.go` apply measured placement guards. Add measured slow-Guest exclusion for multi-Guest placements, with hysteresis and safe transition testing. |
+| EXTRA-07 | Partial | `internal/safedownload/content_cache.go` reuses verified file content. Live native weights remain session-owned. A validated runtime/ABI/hash/lease-aware reuse protocol and PLE scoping remain. |
+| EXTRA-08 | Partial | `internal/dashboard/benchmark_placement.go` compares controlled topologies and favors a smaller viable placement. Add load-time amortization and measured whole-model-remote comparison across representative sessions. |
+| PERF-04 | Partial | `internal/dashboard/autotune.go` exercises supported configuration variants and honors cancellation. Add successive halving, a budget and TTL-bound measured fingerprints where they improve throughput. |
+| PERF-05 | Partial | Benchmark workloads distinguish prefill and decode. `internal/clusterplan/adaptive.go` uses link/placement measurements. Workload-aware prefill/decode modeling and physical transition validation remain. |
+| STAB-04 | Partial | `internal/rpcmesh/hub.go` caps claimed plus waiting connections per relay and shares tunnel limits. Local OpenAI and dashboard inference use caller cancellation. CLI chat keeps the dial limit and supports Ctrl-C. Whole-model Guest jobs still use a fixed execution lease and need a validated renewable lease. |
+| STAB-05 | Partial | `internal/openai/store.go` and `internal/coordinator/jobs.go` keep bounded state in RAM. Optional consent-driven durable recovery and exactly-once restart tests are pending. |
+| STAB-06 | Awaiting validation | `Dockerfile` pins verified registry digests and includes an unprivileged readiness check. `compose.yaml` limits logs and uses host loopback for management. `deploy/nodexlm.service` supplies systemd isolation. Go readiness and systemd script tests ran; the Docker gate needs a Docker runner. |
+| STAB-07 | Partial | RPC tests reproduce missing replies and EOF. `scripts/e2e-rpc.py` can stop an enrolled same-machine Guest and checks recovery of the same model. A privileged LAN fault matrix for DROP/Doze/disk-full and a two-week soak remain unexecuted. |
+| FALL-02 | Partial | `internal/safedownload/fetch.go` and `ranges.go` implement verified staging and resumption. Opt-in, hash-pinned mirror allowlists are pending. |
+| FALL-03 | Partial | `internal/llamaruntime/runtime_integrity.go` and `cmd/nodexlm/guest_update.go` cover verified installs and update recovery. Persist and verify a last-known-good device/driver/backend record with explicit rollback tests. |
+| FALL-04 | Partial | `internal/local/backend.go` rejects incompatible native settings explicitly. Add evidence-based alternatives for KV, speculation and context without changing quality parameters implicitly. |
+| SEC-05 | Partial | Existing global Origin, CORP and authentication scopes are exercised by dashboard tests; paired control clients reject redirects. Bounded per-origin/session authentication backoff still needs implementation and tests. |
+| SEC-06 | Partial | `security.yml` runs bounded framing, fragmentation, discovery and archive fuzzing on schedule/manual dispatch. Extend fuzzing to signed grants/manifests and JNI/Android parsers. |
+| SEC-07 | Partial | `internal/protocol/peer_grant.go` binds proofs to nonce, grant, scope and epoch, with replay and age checks. Both peers still use wall-clock windows. Replace the proof timing dependency with a challenged, cross-platform flow and test skew without relaxing replay protection. |
+| COMP-03 | Partial | CGO-disabled Go builds passed for Linux ARMv7, Darwin amd64 and Windows amd64/arm64. Native software, driver and physical validation is still required before advertising new GGML targets. |
+| COMP-04 | Partial | `internal/pairing/discovery.go` currently gates LAN enrollment and discovery to IPv4. IPv6 scope, dual-stack discovery, mobile parser parity and mixed-network tests remain. |
+| COMP-05 | Validated | The Host accepts `--model-aliases alias=model.gguf` or `NODEXLM_MODEL_ALIASES`. `internal/dashboard/pool.go` resolves aliases only for loaded models, rejects duplicate keys and lists loaded aliases in `/v1/models`. Dashboard and OpenAI share canonical resolution. HTTP tests and the native cluster E2E exercise listing and inference. |
+| EXTRA-09 | Partial | Relay capacity and blocked writes are bounded in Go and Rust. Adaptive backpressure across memory, upload parallelism, bandwidth and temperature requires representative multi-device throughput and memory tests. |
+| EXTRA-10 | Partial | `internal/dashboard/inference_resources.go` and existing device/transfer reporting expose inference estimates. Actual per-process control-plane/native RSS, CPU and VRAM accounting remains platform-specific work. |
+| EXTRA-11 | Partial | `internal/dashboard/benchmarks_cache.go` persists a capped, atomic 24-hour cache without prompts. Require authenticated model content identity, driver and network/topology invalidation before wider automatic placement reuse. |
+| EXTRA-12 | Partial | `BenchmarkRPCFramingTLS` measures synthetic raw vs compressible fixtures in both directions. Extend with representative tensor classes, codec CPU/RSS and Android thermal/energy data. |
+| FALL-05 | Partial | `internal/config/config.go` persists the enrolled URL. CLI accepts an explicit Host/pin and supports DNS-SD where available. Implement a pinned unicast lookup/re-address flow that preserves identity across Host address changes. |
+| SEC-08 | Partial | E2E diagnostic output masks pairing codes and relay warnings omit private socket paths. Security tooling is pinned to govulncheck v1.10.0. Complete signed upstream provenance, credential/URL redaction and audit remaining action refs and dependency sources. |
+| COMP-06 | Partial | `docs/GUIA_ANDROID.md` documents foreground, Doze and OEM behavior and `docs/PRIVATELM_MOBILE_FOLLOWUP.md` records the foreground-only iOS limit. Validate across physical Android versions/ROMs and iOS before extending compatibility claims. |
+| COMP-07 | Validated | `go.mod` sets Go 1.26.11 as the minimum and retains Go 1.27.4 as the preferred CI/build toolchain. Linux Go suites ran with both. |
+| PERF-01 | Validated | TLS 1.3 loopback A/B shows one fewer underlying TCP write for compact frames and no write savings on 64 KiB raw frames. `compression.go` only coalesces within the 16 KiB TLS plaintext limit. The 64 KiB wire framing contract is unchanged. |
+| PERF-03 | Validated | `internal/local/stream.go` validates every joined data event and compacts only multiline JSON. `internal/openai/stream.go` emits valid data fields, requires protocol-specific termination and preserves partial tool/error events. Go and native SSE E2E cover the changed paths. The official OpenAI and Agents SDK scripts also passed locally with the pinned native archive and verified GGUF fixtures. |
+| PERF-06 | Validated | `internal/netclient/client_test.go` shows paired TLS 1.3 connection reuse, certificate pinning and redirect rejection. The idle per-origin pool stays at eight. No end-user latency or idle-memory speedup is inferred from this check. |
 
-1. Native liveness: STAB-01, STAB-03, STAB-04, STAB-07, EXTRA-01. Per-session
-   request/response progress from the pinned engines, idle health checks,
-   explicit limits and network chaos tests. Never infer failure from idle bytes.
-2. Security: SEC-01 (standard PAKE or independent audit), SEC-02, SEC-03,
-   SEC-04, SEC-05, SEC-06, SEC-07, SEC-08. Fail closed on release signatures;
-   establish independently controlled signing trust, not self-issued trust.
-3. Placement and compression: PERF-02, PERF-04, PERF-05, EXTRA-02 through
-   EXTRA-12. Measure prefill/decode, real memory and per-direction link costs;
-   avoid new dependencies until data warrants them.
-4. Recovery/persistence: STAB-02, STAB-05, STAB-06, FALL-01 through FALL-05.
-   Never silently replay a streamed response, change model, or use external AI.
-5. Compatibility: COMP-01 through COMP-07. Candidate-only upstream rebases,
-   capability catalog, platform builds, dual-stack discovery, explicit aliases,
-   OEM guidance, reproducible toolchains.
+## Simplification review
 
-## Gates
+- Removed shared dashboard/OpenAI whole-request inference deadlines and the
+  settings-dependent timeout resolver. Caller cancellation is propagated by the
+  same request contexts. Chat CLI removes only the response-header bound on its
+  dedicated inference client and retains the connect bound.
+- Removed the test-only `ServeTunnel`, `Hub.Endpoints`, and
+  `preflightRPCGuests` wrappers, the unreferenced `Server.RPCEndpoints` and
+  `pairing.ListenAddress`, and the relay bridge forwarding wrapper. Full-tree
+  reference searches covered production and tests. Consumers moved to
+  `ServeRuntimeTunnel`, `ReadyNodes`, `preflightRPCGuestsRuntime` or
+  `bridgeTracked`. No public HTTP route used those symbols.
+- Replaced separate native startup and idle HTTP request logic with
+  `nativeHealthReady`. A probe owns its cancellation and cannot publish stale
+  health after request admission or process replacement. Relay socket directories
+  are owned and cleaned up per relay, including after revocation.
+- Replaced Go's split version and patch helpers with a single pinned stock/Trellis
+  version lookup. Runtime admission still requires the native data-path probe.
+- Native tunnel supervision uses a timer only for an observable pending reply.
+  It cannot determine graph compute progress from the passive wire. The first
+  reply after one-way graph work remains unbounded until its full header arrives.
+  Transport failures remain subject to OS keepalive and write bounds.
+- Reused existing workflows and dependencies. Docker runs on relevant PRs, and
+  the existing security job runs the extra fuzz targets only when scheduled or
+  dispatched. Pages still render independently of opt-in publication.
 
-Go/race/vet and targeted RPC E2E on the exact PR revision. Android build
-when Android or native sources change; physical Android interoperability remains required. Check native
-protocol parity, including Trellis/Android. Physical matrix: CPU, Vulkan,
-CUDA, Metal, ARMv7/ARM64, mixed topology. Measure MTTR, load, prefill, decode,
-CPU and RAM against identical baseline. Do not declare native hang detection,
-release provenance, PAKE audit or physical acceptance complete from unit tests.
+## Validation and reproduction
 
-## P0 follow-up
+- Go `go test -race ./... -timeout 120s`, `go vet ./...`, formatting and
+  CGO-disabled cross builds for Linux ARMv7, Darwin amd64 and Windows amd64/arm64.
+  Use `GOTOOLCHAIN=local go test ./... -timeout 120s` with Go 1.26.11 to test
+  the minimum explicitly.
+- Rust 1.94.0 `cargo test --locked` in `android/rpc-rust`. This exercises the
+  Linux host target of the Rust transport crate. Android NDK, Gradle, APK
+  signing and iOS/Metal must be checked on their appropriate runners.
+- JavaScript console checks and real Chromium/Playwright covered login, multi-turn
+  SSE, history, cancellation and responsive layout with two native Guests. The
+  official OpenAI SDK and Agents SDK passed tools, Chat Completions, Responses
+  and embeddings with the verified Qwen and BGE fixtures from the workflow.
+- Installer smoke, Android change-scope script,
+  systemd handoff script, benchmark-cluster/lab tests, benchmark rendering,
+  coordinator smoke and `govulncheck@v1.10.0` were exercised on Linux.
+- The real E2E uses two independently enrolled CPU Guests, the pinned stock
+  RPC archive and the hash-verified `stories260K.gguf`, on a Linux amd64 VM
+  exposing AMD EPYC 9V45 vCPUs. The environment denies AF_UNIX socket creation
+  and netlink multicast inventory. Use `NODEXLM_TEST_RPC_TRANSPORT=tcp`
+  locally with the existing script and the verified fixture paths from
+  `e2e-rpc.yml`. Set `NODEXLM_TEST_PREPLANNED_UPLOAD=1` and
+  `NODEXLM_TEST_GUEST_FAILURE=1` for the two-direction load and recovery checks.
+- The optional Linux cancel-during-load polling fixture (`NODEXLM_TEST_DEVICE_MICROBENCH=1`)
+  missed the 1.2 MB model load locally on both the previous HEAD and the changed
+  tree. It needs a workload with an observable upload window. The native
+  microbench executed before that failure.
+- `go test ./internal/rpcmesh -run '^$' -bench '^BenchmarkRPCFramingTLS$' -benchmem -benchtime=200ms -count=3`
+  measured synthetic frames on loopback, with the pinned Go toolchain. Deflate
+  frames used 2→1 underlying TCP writes and 142→120 bytes in both directions.
+  Raw frames used about 5 writes and 65,654 bytes in both cases. Timing varied
+  between runs. The benchmark excludes codec encoding time, uses synthetic data
+  and counts calls to the TCP connection. The benchmark does not measure OS
+  syscalls, GPU time, energy, production RSS or a 15% reduction in model load.
+- For physical runs, use `scripts/hardware-acceptance.py --help`,
+  `docs/GUIA_ANDROID.md` and `docs/OPERATIONS.md`. Record matching model hashes,
+  runtime/backend/driver versions, network and workload settings, TTFT/prefill/
+  decode p50/p95, tokens/s, CPU/RSS/VRAM and bytes per direction. Validate idle
+  failure within 60 seconds and confirmed fault propagation within five seconds.
+  Test silent TCP DROP within 120 seconds on an isolated LAN with a privileged
+  network operator, then exercise cancellation, CPU/GPU/thermal transitions,
+  Android ARM64/ARMv7, iOS, Windows, Trellis/PLE and a two-week soak. No physical
+  hardware, energy or independent security audit result is claimed here.
 
-- STAB-01 / EXTRA-01: track exact claimed native session IDs and response
-  progress for both pinned GGML ABIs. Default 120 s pending-response bound
-  (NODEXLM_RPC_RESPONSE_TIMEOUT=duration, 0 disables the application watchdog).
-  Native commands without responses are not treated as outstanding; a later
-  response-bearing command fences their execution. Unknown wire framing is
-  left untouched. A long legitimate pending operation can exceed the default:
-  tune the per-operation timeout for unusually slow hardware.
-- EXTRA-01: resident health monitor probes only idle native servers and marks
-  them unhealthy after two failures; existing recovery reloads before the next
-  request. It does not prove detection of all GPU hangs, especially host-only
-  computation with a responsive health endpoint.
-- EXTRA-02: count authenticated packaged Android candidates before their native
-  startup; signed runtime policy, exact ABI and native preflight still gate
-  execution. Existing explicit Trellis experimental enablement is retained.
-- SEC-01: stable Android and desktop tag workflows fail closed. Standard PAKE
-  migration or independent audit remains a release blocker; do not claim
-  implementation of a PAKE or replace it with a homegrown crypto protocol.
+## Update and release
 
-Physical DROP/kill, prefill, slow ARMv7, and Trellis candidate interoperability
-must be verified before claiming P0 acceptance. No native pin changed.
+Use matched Host and Guest application builds through the existing release
+pipelines. The native revisions, wire framing, pairing format and credentials
+remain compatible with this branch. The stable pairing gate remains active.
+The Docker readiness command is `nodexlm healthcheck`. It targets the default
+loopback console, or `--addr 127.0.0.1:<port>` with a custom console port.
+`/healthz` is liveness and `/readyz` reports control-plane readiness while the
+Host is accepting work. No model is required for readiness.

@@ -3,7 +3,9 @@
 //! second network protocol or a large new Rust dependency.
 use libc::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::{io, mem};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+
+use crate::write_rpc;
 
 const MAX: usize = 64 * 1024;
 const MIN_COMPRESS: usize = 16 * 1024;
@@ -110,9 +112,7 @@ async fn write_frames<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut r: R, mut
         let mut header = [0; 8];
         header[..4].copy_from_slice(&(n as u32).to_be_bytes());
         header[4..].copy_from_slice(&(data.len() as u32).to_be_bytes());
-        w.write_all(&header).await?;
-        w.write_all(data).await?;
-        w.flush().await?;
+        write_rpc(&mut w, &header, data).await?;
     }
 }
 async fn read_frames<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut r: R, mut w: W) -> io::Result<()> {
@@ -131,8 +131,7 @@ async fn read_frames<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut r: R, mut 
             r.read_exact(&mut encoded[..wire]).await?;
             decode(&encoded[..wire], n, &mut raw)?;
         }
-        w.write_all(&raw[..n]).await?;
-        w.flush().await?;
+        write_rpc(&mut w, &[], &raw[..n]).await?;
     }
 }
 pub async fn bridge<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin>(remote: A, local: B) -> io::Result<()> {
@@ -143,6 +142,7 @@ pub async fn bridge<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     #[test]
     fn raw_deflate_roundtrip_and_strict_lengths() {
         let raw = vec![42;MAX];

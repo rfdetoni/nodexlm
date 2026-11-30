@@ -122,6 +122,18 @@ func (s *Server) updateDirective(commit string) protocol.UpdateDirective {
 	return protocol.UpdateDirective{RequiredBuildCommit: s.buildCommit, RequiredVersion: s.buildVersion, UpdateRequired: s.buildCommit != "" && commit != s.buildCommit}
 }
 
+// Readiness refers to the control plane. An unloaded model is a valid Host state.
+func (s *Server) readiness(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	ready := !s.draining && !s.fenced
+	s.mu.Unlock()
+	if !ready {
+		respond(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	respond(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
 // Handler includes administrative endpoints and must only be exposed on localhost.
 func (s *Server) Handler() http.Handler { return s.handler(true) }
 
@@ -134,6 +146,9 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	if administrative {
+		mux.HandleFunc("GET /readyz", s.readiness)
+	}
 	mux.HandleFunc("POST /v1/nodes/enroll", s.enroll)
 	mux.HandleFunc("GET /v1/pairing/offer", s.pairingOffer)
 	if administrative {
@@ -801,7 +816,6 @@ func (s *Server) Cleanup(ctx context.Context) {
 
 // RPCEndpoints returns the loopback-only RPC endpoints whose Guests have
 // active authenticated connections. Each endpoint represents one remote node.
-func (s *Server) RPCEndpoints() []string                   { return s.rpcHub.Endpoints() }
 func (s *Server) RPCNodes() map[string]string              { return s.rpcHub.ReadyNodes() }
 func (s *Server) RPCIdleNodes() map[string]string          { return s.rpcHub.IdleNodes() }
 func (s *Server) RPCStats() map[string]rpcmesh.TunnelStats { return s.rpcHub.Stats() }

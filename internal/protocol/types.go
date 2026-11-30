@@ -63,6 +63,10 @@ type RuntimeCapability struct {
 	TrellisAndroidCandidate bool     `json:"trellis_android_candidate,omitempty"`
 }
 
+func (c RuntimeCapability) MatchesRPCWire(wire [3]byte) bool {
+	return c.RPCProtocolMajor == int(wire[0]) && c.RPCProtocolMinor == int(wire[1]) && c.RPCProtocolPatch == int(wire[2])
+}
+
 type Device struct {
 	BuildCommit string `json:"build_commit,omitempty"`
 	AppVersion  string `json:"app_version,omitempty"`

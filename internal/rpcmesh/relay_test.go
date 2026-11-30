@@ -52,7 +52,7 @@ func testEncryptedRPCTunnelTransportsBinary(t *testing.T, compressed bool) {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
-		hub.ServeTunnel(w, r, "test")
+		hub.ServeRuntimeTunnel(w, r, "test", false)
 	}))
 	defer server.Close()
 	cert := server.TLS.Certificates[0].Certificate[0]
@@ -70,9 +70,8 @@ func testEncryptedRPCTunnelTransportsBinary(t *testing.T, compressed bool) {
 	go func() { done <- Connect(ctx, client, rpc.Addr().String()) }()
 	var endpoint string
 	for i := 0; i < 100; i++ {
-		eps := hub.Endpoints()
-		if len(eps) > 0 {
-			endpoint = eps[0]
+		if ready := hub.ReadyNodes()["test"]; ready != "" {
+			endpoint = ready
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -142,7 +141,7 @@ func TestRelayReclaimsDisconnectedIdleTunnels(t *testing.T) {
 	hub := NewHub()
 	defer hub.Close()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hub.ServeTunnel(w, r, "node")
+		hub.ServeRuntimeTunnel(w, r, "node", false)
 	}))
 	defer server.Close()
 

@@ -22,18 +22,18 @@ func verifyHostRuntimePolicy(credential protocol.Credential, signed *protocol.Si
 		return err
 	}
 	p := signed.Policy
+	wire := llamaruntime.RPCWireVersion(p.Engine == "trellis")
+	matchingWire := [3]byte{p.RPCMajor, p.RPCMinor, p.RPCPatch} == wire
 	if p.Engine == "trellis" {
 		if p.HostBuildCommit != buildCommit || p.SourceCommit != llamaruntime.TrellisSourceCommit ||
-			p.Release != llamaruntime.TrellisRPCRelease || p.RPCMajor != 10 || p.RPCMinor != 0 ||
-			p.RPCPatch != 3 || len(p.ArchiveSHA256) != 0 {
+			p.Release != llamaruntime.TrellisRPCRelease || !matchingWire || len(p.ArchiveSHA256) != 0 {
 			return errors.New("unrecognized Trellis RPC runtime policy")
 		}
 		return nil
 	}
-	major, minor := llamaruntime.RPCProtocolVersion()
 	if p.HostBuildCommit != buildCommit || p.Engine != "llama.cpp" || p.ExperimentalGPU ||
 		p.SourceCommit != llamaruntime.SourceCommit || p.Release != llamaruntime.BundledRPCRelease() ||
-		p.RPCMajor != major || p.RPCMinor != minor || p.RPCPatch != llamaruntime.RPCProtocolPatch() ||
+		!matchingWire ||
 		!maps.Equal(p.ArchiveSHA256, llamaruntime.PublishedRPCDigests()) {
 		return errors.New("Host runtime policy differs from the reviewed local release catalog")
 	}

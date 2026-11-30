@@ -9,12 +9,12 @@ import (
 )
 
 func TestCompatibleStockRPC(t *testing.T) {
-	major, minor := llamaruntime.RPCProtocolVersion()
+	wire := llamaruntime.RPCWireVersion(false)
 	pinned := protocol.RuntimeCapability{
 		RPCSourceCommit:  llamaruntime.SourceCommit,
-		RPCProtocolMajor: int(major),
-		RPCProtocolMinor: int(minor),
-		RPCProtocolPatch: int(llamaruntime.RPCProtocolPatch()),
+		RPCProtocolMajor: int(wire[0]),
+		RPCProtocolMinor: int(wire[1]),
+		RPCProtocolPatch: int(wire[2]),
 	}
 	if !compatibleStockRPC(pinned, true) || !compatibleStockRPC(pinned, false) {
 		t.Fatal("rejected pinned native ABI")

@@ -77,11 +77,11 @@ func TestTrellisNativeAuthenticatedCluster(t *testing.T) {
 			t.Fatal("Android CPU candidate must not receive GPU authorization")
 		}
 	}
-	major, minor := llamaruntime.RPCProtocolVersion()
+	wire := llamaruntime.RPCWireVersion(false)
 	stock := protocol.RuntimeCapability{
 		Engine: "ggml-rpc-cpu", Installed: true, RPCDevices: []string{"cpu"},
-		RPCSourceCommit: llamaruntime.SourceCommit, RPCProtocolMajor: int(major),
-		RPCProtocolMinor: int(minor), RPCProtocolPatch: int(llamaruntime.RPCProtocolPatch()),
+		RPCSourceCommit: llamaruntime.SourceCommit, RPCProtocolMajor: int(wire[0]),
+		RPCProtocolMinor: int(wire[1]), RPCProtocolPatch: int(wire[2]),
 	}
 	guests := []guest{
 		{profile: protocol.Device{Name: "desktop-native", Platform: "linux", Architecture: "amd64"}},

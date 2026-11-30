@@ -53,8 +53,18 @@ func (e *Engine) GenerateStream(ctx context.Context, request protocol.ChatReques
 		}
 		payload := frame[len("data: "):]
 		done := bytes.Equal(payload, []byte("[DONE]"))
-		if !done && !json.Valid(payload) {
-			return false, errors.New("invalid backend SSE JSON")
+		if !done {
+			if bytes.IndexByte(payload, '\n') >= 0 {
+				// OpenAI clients may expect one data field. Compact only multiline
+				// JSON, preserving number literals and escaped string contents.
+				compact := bytes.NewBuffer(append(make([]byte, 0, len(frame)+2), "data: "...))
+				if err := json.Compact(compact, payload); err != nil {
+					return false, errors.New("invalid backend SSE JSON")
+				}
+				frame = compact.Bytes()
+			} else if !json.Valid(payload) {
+				return false, errors.New("invalid backend SSE JSON")
+			}
 		}
 		// The emitter may retain the slice. Never reuse an emitted frame.
 		out := append(frame, '\n', '\n')
@@ -67,7 +77,7 @@ func (e *Engine) GenerateStream(ctx context.Context, request protocol.ChatReques
 	size := 0
 	for scan.Scan() {
 		line := scan.Bytes()
-		size += len(line)
+		size += len(line) + 1
 		if size > 1<<20 {
 			return errors.New("backend SSE event too large")
 		}
@@ -105,10 +115,11 @@ func (m *Managed) withEndpoint(ctx context.Context, generate func(*Engine) error
 		err := m.ensure(ctx)
 		endpoint := m.endpoint
 		if err == nil && m.unhealthy {
-			err = errors.New("native runtime unhealthy; reload required")
+			err = protocol.ErrRuntimeUnhealthy
 		}
 		if err == nil {
 			m.activeRequests++
+			m.beginNativeRequestLocked()
 		}
 		m.mu.Unlock()
 		if err != nil {
@@ -131,7 +142,7 @@ func (m *Managed) withEndpoint(ctx context.Context, generate func(*Engine) error
 		return err
 	}
 	if m.unhealthy {
-		return errors.New("native runtime unhealthy; reload required")
+		return protocol.ErrRuntimeUnhealthy
 	}
 	defer func() {
 		if !m.KeepLoaded {
@@ -142,8 +153,17 @@ func (m *Managed) withEndpoint(ctx context.Context, generate func(*Engine) error
 			}
 		}
 	}()
+	m.beginNativeRequestLocked()
 	return generate(m.endpoint)
 }
+func (m *Managed) beginNativeRequestLocked() {
+	m.requestSequence++
+	if m.idleProbe != nil {
+		m.idleProbe()
+		m.idleProbe = nil
+	}
+}
+
 func (m *Managed) GenerateStream(ctx context.Context, req protocol.ChatRequest, emit func([]byte) error) error {
 	m.normalizeModel(&req)
 	return m.withEndpoint(ctx, func(engine *Engine) error { return engine.GenerateStream(ctx, req, emit) })
