@@ -8,7 +8,7 @@ val trellisOutput = layout.buildDirectory.dir("generated/trellis/jniLibs")
 val hostEnabled = providers.gradleProperty("nodexHost").map { it == "true" }.orElse(false).get()
 val hostOutput = layout.buildDirectory.dir("generated/androidHost/jniLibs")
 val liteRTEnabled = providers.gradleProperty("nodexLiteRT").map { it == "true" }.orElse(false).get()
-val rustRpcEnabled = providers.gradleProperty("nodexRustRpc").map { it == "true" }.orElse(false).get()
+val rustRpcEnabled = providers.gradleProperty("nodexRustRpc").map { it == "true" }.orElse(true).get()
 val kleidiAiEnabled = providers.gradleProperty("nodexKleidiAi").map { it == "true" }.orElse(true).get()
 val rustRpcOutput = layout.buildDirectory.dir("generated/rustRpc/jniLibs")
 val llamaRevision = groovy.json.JsonSlurper().parse(file("../../internal/llamaruntime/revision.json")) as Map<*, *>

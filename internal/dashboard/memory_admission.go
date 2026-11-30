@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
+	"github.com/rfdetoni/nodexlm/internal/hardware"
 	"github.com/rfdetoni/nodexlm/internal/local"
 )
 
@@ -99,4 +100,17 @@ func validatePlacementMemory(meta local.GGUFInfo, s Settings, modelBytes, hostBu
 			(required+clusterplan.MiB-1)/clusterplan.MiB, total/clusterplan.MiB)
 	}
 	return nil
+}
+
+func (m *Manager) measureModelBudget(path string, s Settings, meta local.GGUFInfo) (int64, uint64, string, error) {
+	size, err := local.ModelSize(path)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	profile := hardware.Collect("Host", nil)
+	if meta.Trellis {
+		profile = trellisHostProfile(profile, s)
+	}
+	budget, err := m.hostBudget(s, profile)
+	return size, budget, hardware.BenchmarkIdentity(profile), err
 }

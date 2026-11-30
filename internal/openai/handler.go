@@ -217,6 +217,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Error(w, api.Status, api.Message, api.Param, api.Code)
 			} else {
 				status := 502
+				if errors.Is(err, protocol.ErrInferenceCapacity) {
+					status = http.StatusTooManyRequests
+					w.Header().Set("Retry-After", "1")
+				}
 				if errors.Is(err, context.DeadlineExceeded) {
 					status = 504
 				}

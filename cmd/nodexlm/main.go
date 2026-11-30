@@ -362,9 +362,10 @@ func serve(args []string) error {
 				memory := clusterplan.RPCMemory(profile)
 				out = append(out, dashboard.RPCGuest{
 					ID: profile.ID, Name: profile.Name, Endpoint: endpoint,
-					CapacityBytes:  clusterplan.Budget(profile),
-					RPCDeviceKinds: append([]string(nil), profile.Runtime.RPCDevices...),
-					RAMBudgetBytes: memory.RAM, GPUBudgetBytes: memory.GPU,
+					CapacityBytes:     clusterplan.Budget(profile),
+					BenchmarkIdentity: hardware.BenchmarkIdentity(profile),
+					RPCDeviceKinds:    append([]string(nil), profile.Runtime.RPCDevices...),
+					RAMBudgetBytes:    memory.RAM, GPUBudgetBytes: memory.GPU,
 				})
 			}
 			return out
@@ -1305,6 +1306,7 @@ func rpcNodeOnce(args []string) error {
 		if *device != "" {
 			profile.Runtime.RPCDevices = nativeKinds
 		}
+		profile.Runtime.Engine = "llama.cpp"
 		profile.Runtime.Installed = true
 		profile.Runtime.Benchmark = true
 		profile.Runtime.ReconnectFailures = cli.ReconnectFailures.Load()

@@ -1,7 +1,9 @@
 package coordinator
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,10 +15,13 @@ import (
 const renewableJobTTL = 40 * time.Second
 
 type jobEvents struct {
-	changed    chan struct{}
-	frames     []json.RawMessage
-	bytes      int
-	leaseUntil time.Time
+	changed        chan struct{}
+	frames         []json.RawMessage
+	bytes          int
+	leaseUntil     time.Time
+	room           chan struct{}
+	stopUpload     context.CancelFunc
+	uploadComplete bool
 }
 
 func (s *Server) expireJobLeaseLocked(j *protocol.Job, now time.Time) {
@@ -36,6 +41,9 @@ func (s *Server) expireJobLeaseLocked(j *protocol.Job, now time.Time) {
 
 func (s *Server) notifyLocked(id string) {
 	if e := s.events[id]; e != nil {
+		if j := s.jobs[id]; e.stopUpload != nil && j != nil && j.Status != "running" {
+			e.stopUpload()
+		}
 		select {
 		case e.changed <- struct{}{}:
 		default:
@@ -103,48 +111,106 @@ func (s *Server) nodeJob(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, map[string]string{"status": j.Status})
 }
-func (s *Server) streamChunk(w http.ResponseWriter, r *http.Request) {
+
+const jobStreamPattern = "POST /v1/nodes/jobs/{id}/stream"
+
+// A job accepts exactly one ordered upload. When the caller cannot consume, a
+// bounded mailbox applies backpressure to the worker's HTTP request body.
+func (s *Server) uploadJobStream(w http.ResponseWriter, r *http.Request) {
 	_, id := s.identify(r)
 	if id == "" {
 		fail(w, 401, "unauthorized")
 		return
 	}
-	var in struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if !parse(w, r, &in) {
+	if r.Header.Get("Content-Type") != "application/x-ndjson" {
+		fail(w, 415, "expected NDJSON")
 		return
 	}
-	if len(in.Data) == 0 || len(in.Data) > 65536 {
-		fail(w, 400, "invalid stream event")
+	jid := r.PathValue("id")
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	s.mu.Lock()
+	getActive := func() *jobEvents {
+		j, n := s.jobs[jid], s.nodes[id]
+		s.expireJobLeaseLocked(j, time.Now())
+		if j == nil || n == nil || j.NodeID != id || n.active != jid || j.Status != "running" || !j.Request.Stream {
+			return nil
+		}
+		return s.events[jid]
+	}
+	e := getActive()
+	if e == nil || e.stopUpload != nil {
+		s.mu.Unlock()
+		fail(w, 409, "job not available for upload")
 		return
 	}
-	if bytes.IndexByte(in.Data, '\n') >= 0 || bytes.IndexByte(in.Data, '\r') >= 0 {
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, in.Data); err != nil {
+	e.stopUpload, e.room = cancel, make(chan struct{}, 1)
+	s.mu.Unlock()
+
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Time{}) // lease and caller cancellation own the upload
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = controller.SetReadDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
+
+	scanner := bufio.NewScanner(r.Body)
+	scanner.Buffer(make([]byte, 4096), maxBody+2)
+	done := false
+	for scanner.Scan() {
+		raw := scanner.Bytes()
+		if done {
+			fail(w, 400, "data after stream terminator")
+			return
+		}
+		if bytes.Equal(raw, []byte("[DONE]")) {
+			done = true
+			continue
+		}
+		if len(raw) == 0 || len(raw) > maxBody || raw[0] != '{' || !json.Valid(raw) {
 			fail(w, 400, "invalid stream event")
 			return
 		}
-		in.Data = compact.Bytes()
+		for {
+			s.mu.Lock()
+			if getActive() != e || ctx.Err() != nil {
+				s.mu.Unlock()
+				fail(w, 409, "job no longer streaming")
+				return
+			}
+			if len(e.frames) < 128 && e.bytes+len(raw) <= 2*maxBody {
+				e.bytes += len(raw)
+				e.frames = append(e.frames, bytes.Clone(raw))
+				s.notifyLocked(jid)
+				s.mu.Unlock()
+				break
+			}
+			s.mu.Unlock()
+			select {
+			case <-e.room:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	if !done || scanner.Err() != nil {
+		fail(w, 400, "incomplete stream upload")
+		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	jid := r.PathValue("id")
-	j := s.jobs[jid]
-	s.expireJobLeaseLocked(j, time.Now())
-	e := s.events[jid]
-	n := s.nodes[id]
-	if j == nil || n == nil || j.NodeID != id || n.active != jid || j.Status != "running" || !j.Request.Stream || e == nil {
-		fail(w, 409, "job not streaming on this node")
+	if getActive() != e || ctx.Err() != nil {
+		s.mu.Unlock()
+		fail(w, 409, "job no longer streaming")
 		return
 	}
-	if e.bytes+len(in.Data) > maxBody/2 || len(e.frames) >= 128 {
-		fail(w, 429, "stream buffer exceeded")
-		return
-	}
-	e.bytes += len(in.Data)
-	e.frames = append(e.frames, in.Data)
-	s.notifyLocked(jid)
+	e.uploadComplete = true
+	s.mu.Unlock()
 	w.WriteHeader(204)
 }
 
@@ -177,6 +243,12 @@ func (s *Server) waitChat(w http.ResponseWriter, r *http.Request, id string, str
 		j := *job
 		frames := events.frames
 		events.frames, events.bytes = nil, 0
+		if len(frames) > 0 {
+			select {
+			case events.room <- struct{}{}:
+			default:
+			}
+		}
 		changed := events.changed
 		s.mu.Unlock()
 		for _, frame := range frames {

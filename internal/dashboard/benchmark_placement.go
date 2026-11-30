@@ -59,7 +59,7 @@ func (p *benchmarkPlacement) waitForRPCIdle(ctx context.Context, provider func()
 				missing = true
 				continue
 			}
-			if current.Endpoint != prev.Endpoint || !validRPCDeviceKinds(current) ||
+			if current.Endpoint != prev.Endpoint || current.BenchmarkIdentity != prev.BenchmarkIdentity || !validRPCDeviceKinds(current) ||
 				!slices.Equal(current.RPCDeviceKinds, prev.RPCDeviceKinds) {
 				return errors.New("fixed cluster Guest topology changed")
 			}

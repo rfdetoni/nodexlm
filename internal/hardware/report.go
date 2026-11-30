@@ -5,6 +5,8 @@ package hardware
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
@@ -79,7 +80,7 @@ func memoryDarwin() (uint64, uint64) {
 	return n, available
 }
 func gpuNVIDIA() []protocol.GPUDevice {
-	return parseNVIDIASMI(command(2*time.Second, "nvidia-smi", "--query-gpu=name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"))
+	return parseNVIDIASMI(command(2*time.Second, "nvidia-smi", "--query-gpu=name,memory.total,memory.free,utilization.gpu,driver_version", "--format=csv,noheader,nounits"))
 }
 
 func parseNVIDIASMI(out string) []protocol.GPUDevice {
@@ -89,7 +90,7 @@ func parseNVIDIASMI(out string) []protocol.GPUDevice {
 	var result []protocol.GPUDevice
 	for _, line := range strings.Split(out, "\n") {
 		columns := strings.Split(line, ",")
-		if len(columns) != 4 {
+		if len(columns) != 4 && len(columns) != 5 {
 			continue
 		}
 		total, er1 := strconv.ParseUint(strings.TrimSpace(columns[1]), 10, 64)
@@ -102,6 +103,9 @@ func parseNVIDIASMI(out string) []protocol.GPUDevice {
 		// Unlike Android/iGPU shared heaps this may expand the usable
 		// runtime budget, but must never be added to host RAM twice.
 		gpu := protocol.GPUDevice{DeviceID: fmt.Sprintf("nvidia:%d", len(result)), Name: strings.TrimSpace(columns[0]), Vendor: "nvidia", MemoryType: "dedicated", VRAMBytes: total << 20, FreeVRAMBytes: free << 20}
+		if len(columns) == 5 {
+			gpu.DriverVersion = strings.TrimSpace(columns[4])
+		}
 		if free <= total {
 			used := (total - free) << 20
 			gpu.VRAMUsedBytes = &used
@@ -185,7 +189,7 @@ func Collect(name string, models []string) protocol.Device {
 	d := protocol.Device{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, CPUCount: runtime.NumCPU(), Models: models}
 	switch runtime.GOOS {
 	case "linux":
-		d.RAMBytes, d.AvailableRAMBytes = memoryLinux()
+		d.RAMBytes, d.AvailableRAMBytes = constrainedLinuxMemory(memoryLinux())
 	case "android":
 		d.RAMBytes, d.AvailableRAMBytes = memoryLinux()
 		if total, available, reserve, ok := androidMemory(); ok {
@@ -205,20 +209,24 @@ func Collect(name string, models []string) protocol.Device {
 	if runtime.GOOS == "linux" {
 		d.GPUs = append(d.GPUs, drmDevices("/sys/class/drm")...)
 	}
-	d.Runtime = protocol.RuntimeCapability{Engine: "llama.cpp", Version: llamaruntime.Version}
-	if _, _, err := llamaruntime.Installed(runtimeHome(), "auto"); err == nil {
-		d.Runtime.Installed = true
-	}
 	return d
 }
 
-var runtimeHome = func() string {
-	if v := os.Getenv("NODEXLM_HOME"); v != "" {
-		return v
+// BenchmarkIdentity omits changing utilization, free memory and liveness.
+func BenchmarkIdentity(d protocol.Device) string {
+	gpus := make([]protocol.GPUDevice, 0, len(d.GPUs))
+	for _, gpu := range d.GPUs {
+		gpu.FreeVRAMBytes, gpu.UsagePercent, gpu.VRAMUsedBytes = 0, nil, nil
+		gpus = append(gpus, gpu)
 	}
-	dir, err := os.UserHomeDir()
-	if err != nil {
-		return ".nodexlm"
-	}
-	return dir + string(os.PathSeparator) + ".nodexlm"
+	runtime := d.Runtime
+	runtime.RPCReady, runtime.Installed, runtime.ReconnectFailures = false, false, 0
+	data, _ := json.Marshal(struct {
+		ID, Name, Platform, Architecture, Build string
+		CPU                                     int
+		RAM                                     uint64
+		GPU                                     []protocol.GPUDevice
+		Runtime                                 protocol.RuntimeCapability
+	}{d.ID, d.Name, d.Platform, d.Architecture, d.BuildCommit, d.CPUCount, d.RAMBytes, gpus, runtime})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }

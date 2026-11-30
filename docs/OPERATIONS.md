@@ -30,11 +30,21 @@ The cluster-plan preview uses actual GGUF block metadata and complete shard size
 
 ## Cancellation and scheduling
 
-Disconnecting a Host SSE client cancels its native HTTP request. Unload cancels an active generation/load. Queued-worker requests are notified through channels; `priority` (-10..10, default 0) orders jobs stably within the bounded queue. `DELETE /v1/jobs/ID` cancels queued/running jobs. Go and upgraded Android standalone workers check lease state every second and cancel their backend/native generation. Legacy workers without that protocol may finish their current generation before their lease is reclaimed.
+Disconnecting a Host SSE client cancels its native HTTP request. Unload cancels an active generation/load. Host model admission allows one waiter per active slot and returns HTTP 429 with `Retry-After` when full. Queued-worker requests are notified through channels; `priority` (-10..10, default 0) orders jobs stably within the bounded queue. `DELETE /v1/jobs/ID` cancels queued/running jobs. Go and upgraded Android standalone workers check lease state every second and cancel their backend/native generation. Legacy workers without that protocol may finish their current generation before their lease is reclaimed.
+
+
+Update the Host and standalone desktop/Android Guests together. A streaming
+job sends one authenticated NDJSON upload to `POST /v1/nodes/jobs/{id}/stream`;
+each line is a JSON object, with a `[DONE]` line before closing the request.
+A successful job result requires an acknowledged upload. Existing pairing
+credentials can be used after the applications are updated.
+
+Linux memory admission caps host memory by the effective cgroup limit and
+remaining headroom, including mounted ancestor limits where visible.
 
 ## Android
 
-The patched Android RPC service uses a filesystem Unix socket within private app storage, connected through `LocalSocket`. Patched POSIX desktop bundles also support private Unix sockets; Windows/legacy runtimes use random loopback TCP and require a dedicated account/machine. Thermal status SEVERE always stops the service. Settings add charging-only operation, battery threshold and an hour window (including overnight windows). Restart the Guest after changing preferences. A safety stop posts its reason; restarting requires a deliberate user action. CPU/Vulkan and background behavior require physical-device validation.
+The patched Android RPC service uses a filesystem Unix socket within private app storage, connected by the Rust transport. Patched POSIX desktop bundles also support private Unix sockets; Windows/legacy runtimes use random loopback TCP and require a dedicated account/machine. Thermal status SEVERE always stops the service. Settings add charging-only operation, battery threshold and an hour window (including overnight windows). Restart the Guest after changing preferences. A safety stop posts its reason; restarting requires a deliberate user action. CPU/Vulkan and background behavior require physical-device validation.
 
 ## Docker
 

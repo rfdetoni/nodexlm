@@ -93,6 +93,24 @@ command numbering, reply order and one-way graph commands.
   the existing security job runs the extra fuzz targets only when scheduled or
   dispatched. Pages still render independently of opt-in publication.
 
+## Bottleneck audit follow-up
+
+- Model display inventory reuses GGUF metadata while shard identities, sizes and
+  modification times match. The loading path still performs independent tensor
+  validation. Buffered GGUF parsing cuts per-value reads and heap allocations.
+- Host admission bounds pending generations by slot count and accounts for
+  Linux cgroup memory limits. Whole-model workers send one ordered NDJSON stream
+  per job. Desktop and Android Guests require the matching Host release.
+- The Host, plan preview and controlled benchmarks share the admitted RPC
+  device split. Benchmarks record the available device and driver identity and
+  invalidate when the sampled model fingerprint changes. Speed mode requires a
+  matching single-Guest benchmark to win decode, elapsed latency and cold load.
+- Secondary resident processes share the Host model library and benchmark
+  history. Android RPC is provided by one transport and desktop provisioning
+  uses the pinned stock runtime path. The old Kotlin relay, unpopulated
+  upstream stock artifact branch and unused autotune persistence were removed.
+- HTTP/2 SSE deadlines apply to writing an event and clear after flushing it.
+
 ## Validation and reproduction
 
 - Go `go test -race ./... -timeout 120s`, `go vet ./...`, formatting and

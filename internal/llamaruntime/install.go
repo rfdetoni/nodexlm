@@ -7,13 +7,10 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -26,15 +23,7 @@ import (
 	"github.com/rfdetoni/nodexlm/internal/safedownload"
 )
 
-// A reviewed, immutable upstream release and per-artifact checksums.
-// Update the tag and all hashes together, never download unverified "latest".
-var repoURL = "https://github.com/ggml-org/llama.cpp/releases/download/" + Version + "/"
-
 type Artifact struct{ Name, SHA256 string }
-
-// The pinned source release has no reviewed official binary asset hashes.
-// Do not reuse nightly archive names or hashes from a different source commit.
-var releases = map[string]Artifact{}
 
 func Backend(requested string) (string, error) {
 	if requested == "" || requested == "auto" {
@@ -75,118 +64,6 @@ func executable(dir, name string) string {
 		return nil
 	})
 	return found
-}
-func Installed(home, backend string) (string, string, error) {
-	b, err := Backend(backend)
-	if err != nil {
-		return "", "", err
-	}
-	dir := installDir(home, b)
-	if err := verifyRuntimeCache(dir); err != nil {
-		return "", "", err
-	}
-	server := executable(dir, "llama-server")
-	if server == "" {
-		return "", "", os.ErrNotExist
-	}
-	rpc := executable(dir, "ggml-rpc-server")
-	if rpc == "" {
-		rpc = executable(dir, "rpc-server")
-	}
-	return server, rpc, nil
-}
-func Ensure(ctx context.Context, home, backend string) (string, string, error) {
-	b, err := Backend(backend)
-	if err != nil {
-		return "", "", err
-	}
-	if server, rpc, err := Installed(home, b); err == nil {
-		return server, rpc, nil
-	}
-	a, ok := releases[runtime.GOOS+"/"+runtime.GOARCH+"/"+b]
-	if !ok {
-		// For source-only releases, use the same verified matching pair as RPC.
-		return EnsureDistributed(ctx, home, b)
-	}
-	dir := installDir(home, b)
-	unlock, err := lockRuntimeInstall(dir)
-	if err != nil {
-		return "", "", err
-	}
-	defer unlock()
-	if server, rpc, err := Installed(home, b); err == nil {
-		return server, rpc, nil
-	}
-	if err := quarantineRuntimeCache(dir); err != nil {
-		return "", "", err
-	}
-	// Atomic directory installation: concurrent installers never overwrite a live runtime.
-	stage, err := os.MkdirTemp(filepath.Dir(dir), ".llama-install-")
-	if err != nil {
-		return "", "", err
-	}
-	defer os.RemoveAll(stage)
-	tmp, err := os.CreateTemp(stage, "download-")
-	if err != nil {
-		return "", "", err
-	}
-	defer tmp.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, repoURL+a.Name, nil)
-	if err != nil {
-		return "", "", err
-	}
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", "", fmt.Errorf("official llama.cpp download HTTP %d", resp.StatusCode)
-	}
-	const maxArchive = int64(800 << 20)
-	if resp.ContentLength > maxArchive {
-		return "", "", errors.New("llama.cpp archive exceeds limit")
-	}
-	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(resp.Body, maxArchive+1))
-	if err != nil {
-		return "", "", err
-	}
-	if n > maxArchive {
-		return "", "", errors.New("llama.cpp archive exceeds limit")
-	}
-	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), a.SHA256) {
-		return "", "", errors.New("official llama.cpp archive SHA-256 mismatch")
-	}
-	if _, err = tmp.Seek(0, 0); err != nil {
-		return "", "", err
-	}
-	payload := filepath.Join(stage, "payload")
-	if err = os.Mkdir(payload, 0700); err != nil {
-		return "", "", err
-	}
-	if strings.HasSuffix(a.Name, ".zip") {
-		err = extractZip(tmp, payload)
-	} else {
-		err = extractTar(tmp, payload)
-	}
-	if err != nil {
-		return "", "", err
-	}
-	if executable(payload, "llama-server") == "" {
-		return "", "", errors.New("downloaded artifact has no llama-server binary")
-	}
-	if err := sealRuntimeCache(payload); err != nil {
-		return "", "", err
-	}
-	if err = os.Rename(payload, dir); err != nil {
-		if srv, rpc, existingErr := Installed(home, b); existingErr == nil {
-			return srv, rpc, nil
-		}
-		return "", "", err
-	}
-	return Installed(home, b)
 }
 func securePath(root, name string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(name))
@@ -402,7 +279,7 @@ func AutoExecutable(ctx context.Context, home, requested string) (string, error)
 	}
 	// The default must use the reviewed revision, not an unrelated PATH
 	// binary. Custom binaries remain an explicit operator override.
-	s, _, err := Ensure(ctx, home, "auto")
+	s, _, err := EnsureDistributed(ctx, home, "auto")
 	return s, err
 }
 
@@ -527,15 +404,6 @@ func EnsureDistributed(ctx context.Context, home, requested string) (string, str
 		}
 		slog.Warn("Verified RPC runtime unavailable; trying alternate installation", "backend", backend, "error", publishedErr)
 	}
-	// Existing official archives may already include matching RPC binaries.
-	if _, ok := releases[runtime.GOOS+"/"+runtime.GOARCH+"/"+backend]; ok && !modelWideRPCBuild() {
-		server, rpc, err := Ensure(ctx, home, backend)
-		if err == nil && rpc != "" && SupportsRPC(ctx, server) && (!UnixRPCBundles() || SupportsUnixRPC(ctx, server)) {
-			return server, rpc, nil
-		}
-	}
-	// Some official releases omit GGML_RPC. Automatically build the missing
-	// backend from exactly the same signed release source for both executables.
 	slog.Warn("Precompiled RPC runtime unavailable; checking native source build prerequisites",
 		"backend", backend, "version", Version)
 	if _, err := exec.LookPath("cmake"); err != nil {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rfdetoni/nodexlm/internal/clusterplan"
 	"github.com/rfdetoni/nodexlm/internal/local"
 )
 
@@ -138,8 +139,8 @@ func TestChooseRPCSpeedCanUseHostAlone(t *testing.T) {
 		len(hostOnly.Excluded) != 1 || hostOnly.Excluded[0] != node {
 		t.Fatalf("Host-only speed option was not selected: %+v %v", hostOnly, err)
 	}
-	m.samples["small.gguf"] = InferenceSample{Model: "small.gguf", TokensPerSecond: 10, MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
-	m.samples["small.gguf@"+node] = InferenceSample{Model: "small.gguf@" + node, TokensPerSecond: 30, MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
+	m.samples["small.gguf"] = InferenceSample{Model: "small.gguf", TokensPerSecond: 10, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 7000, LoadMilliseconds: 1200, MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
+	m.samples["small.gguf@"+node] = InferenceSample{Model: "small.gguf@" + node, TokensPerSecond: 30, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 2500, LoadMilliseconds: 1000, MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
 	remote, err := m.chooseRPC(settings, meta, gib, 8*gib, guest)
 	if err != nil || len(remote.Guests) != 1 || remote.Guests[0].ID != node {
 		t.Fatalf("faster measured Guest must remain eligible: %+v %v", remote, err)
@@ -233,7 +234,7 @@ func TestSpeedRequiresComparableBenchmarksAndRemoteOnlyForFasterGuest(t *testing
 	fingerprint := placementTestFingerprint(t, m, settings)
 	meta := local.GGUFInfo{BlockCount: 32}
 	hostKey, guestKey := settings.Model, settings.Model+"@"+node
-	m.samples[hostKey] = InferenceSample{Model: hostKey, TokensPerSecond: 30,
+	m.samples[hostKey] = InferenceSample{Model: hostKey, TokensPerSecond: 30, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 2500, LoadMilliseconds: 1000,
 		MeasuredAt: time.Now(), Kind: "live"}
 	m.samples[guestKey] = InferenceSample{Model: guestKey, TokensPerSecond: 40,
 		MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
@@ -241,7 +242,7 @@ func TestSpeedRequiresComparableBenchmarksAndRemoteOnlyForFasterGuest(t *testing
 	if err != nil || len(choice.Guests) != 0 {
 		t.Fatalf("live Host metrics were treated as controlled benchmark: %+v %v", choice, err)
 	}
-	m.samples[hostKey] = InferenceSample{Model: hostKey, TokensPerSecond: 30,
+	m.samples[hostKey] = InferenceSample{Model: hostKey, TokensPerSecond: 30, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 2500, LoadMilliseconds: 1000,
 		MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
 	// 10% is smaller than the minimum speed margin.
 	m.samples[guestKey] = InferenceSample{Model: guestKey, TokensPerSecond: 33,
@@ -250,12 +251,28 @@ func TestSpeedRequiresComparableBenchmarksAndRemoteOnlyForFasterGuest(t *testing
 	if err != nil || len(choice.Guests) != 0 {
 		t.Fatalf("noise-level improvement triggered RPC splitting: %+v %v", choice, err)
 	}
-	m.samples[guestKey] = InferenceSample{Model: guestKey, TokensPerSecond: 45,
+	m.samples[guestKey] = InferenceSample{Model: guestKey, TokensPerSecond: 45, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 1500, LoadMilliseconds: 1200,
 		MeasuredAt: time.Now(), Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint}
 	choice, err = m.chooseRPC(settings, meta, 3*gib, 8*gib, guest)
 	if err != nil || choice.LocalLayers != 0 || len(choice.Guests) != 1 {
 		t.Fatalf("faster whole-model Guest was split with slower Host: %+v %v", choice, err)
 	}
+	current := m.samples[guestKey]
+	stale := current
+	stale.HardwareIdentity = "old-device"
+	m.samples[guestKey] = stale
+	choice, err = m.chooseRPC(settings, meta, 3*gib, 8*gib, guest)
+	if err != nil || len(choice.Guests) != 0 {
+		t.Fatalf("replaced hardware reused the old rate: %+v %v", choice, err)
+	}
+	slowLoad := current
+	slowLoad.LoadMilliseconds = 12000
+	m.samples[guestKey] = slowLoad
+	choice, err = m.chooseRPC(settings, meta, 3*gib, 8*gib, guest)
+	if err != nil || len(choice.Guests) != 0 {
+		t.Fatalf("faster decode hid the cost of upload: %+v %v", choice, err)
+	}
+	m.samples[guestKey] = current
 	guest[0].CapacityBytes = 2 * gib // Cannot fit full model.
 	choice, err = m.chooseRPC(settings, meta, 3*gib, 8*gib, guest)
 	if err != nil || len(choice.Guests) != 0 {
@@ -315,7 +332,7 @@ func TestNoGuestsOnlyFailsWhenLocalMemoryIsInsufficient(t *testing.T) {
 func TestPlacementBenchmarksRejectIncompatibleSamples(t *testing.T) {
 	now := time.Now()
 	valid := InferenceSample{Model: "model", Kind: "benchmark", RateBasis: "native_decode",
-		Fingerprint: "current", TokensPerSecond: 10, MeasuredAt: now}
+		Fingerprint: "current", TokensPerSecond: 10, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 7000, LoadMilliseconds: 1200, MeasuredAt: now}
 	for _, mutate := range []func(*InferenceSample){
 		func(s *InferenceSample) { s.Kind = "live" },
 		func(s *InferenceSample) { s.Suspect = true },
@@ -387,9 +404,9 @@ func TestChooseRPCSuspectRateFallsBackUntilRemeasured(t *testing.T) {
 	s := Settings{Model: "small.gguf", PlacementStrategy: "speed"}
 	fingerprint := placementTestFingerprint(t, m, s)
 	now := time.Now()
-	m.samples[s.Model] = InferenceSample{Model: s.Model, Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint, TokensPerSecond: 10, MeasuredAt: now}
+	m.samples[s.Model] = InferenceSample{Model: s.Model, Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint, TokensPerSecond: 10, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 7000, LoadMilliseconds: 1200, MeasuredAt: now}
 	key := s.Model + "@guest"
-	sample := InferenceSample{Model: key, Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint, TokensPerSecond: 100, MeasuredAt: now, Suspect: true}
+	sample := InferenceSample{Model: key, Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint, TokensPerSecond: 100, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 900, LoadMilliseconds: 300, MeasuredAt: now, Suspect: true}
 	m.samples[key] = sample
 	guests := []RPCGuest{{ID: "guest", CapacityBytes: 8 * gib}}
 	meta := local.GGUFInfo{BlockCount: 40}
@@ -417,12 +434,12 @@ func TestKVWhatIfDoesNotLoseComparableRates(t *testing.T) {
 	fingerprint := placementTestFingerprint(t, m, s)
 	now := time.Now()
 	for key, rate := range map[string]float64{s.Model: 10, s.Model + "@guest": 100} {
-		m.samples[key] = InferenceSample{Model: key, Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint, TokensPerSecond: rate, MeasuredAt: now}
+		m.samples[key] = InferenceSample{Model: key, Kind: "benchmark", RateBasis: "native_decode", Fingerprint: fingerprint, TokensPerSecond: rate, Tokens: 64, PromptTokens: 16, ElapsedMilliseconds: 64000 / rate, LoadMilliseconds: 1000, MeasuredAt: now}
 	}
 	meta := local.GGUFInfo{BlockCount: 32, EmbeddingLength: 4096, HeadCount: 32, KVHeadCount: 8}
 	guests := []RPCGuest{{ID: "guest", CapacityBytes: 8 * gib, RAMBudgetBytes: 8 * gib, RPCDeviceKinds: []string{"cpu"}}}
 	measurements := m.placementMeasurements(s)
-	original, err := m.chooseRPCWithMeasurements(s, meta, 3*gib, 8*gib, guests, measurements)
+	original, _, err := m.planRPC(s, meta, 3*gib, 8*gib, guests, measurements)
 	if err != nil || len(original.Guests) != 1 {
 		t.Fatalf("fixture did not select measured Guest: %+v %v", original, err)
 	}
@@ -450,7 +467,7 @@ func TestKVWhatIfSuggestsGPUOnlyWhenMemoryActuallyFits(t *testing.T) {
 	meta := local.GGUFInfo{BlockCount: 32, EmbeddingLength: 4096, HeadCount: 32, KVHeadCount: 8}
 	guests := []RPCGuest{{ID: "guest", CapacityBytes: 8192 * mib, GPUBudgetBytes: 4700 * mib, RAMBudgetBytes: 3492 * mib, RPCDeviceKinds: []string{"gpu", "cpu"}}}
 	measurements := m.placementMeasurements(s)
-	original, err := m.chooseRPCWithMeasurements(s, meta, 4096*mib, 0, guests, measurements)
+	original, _, err := m.planRPC(s, meta, 4096*mib, 0, guests, measurements)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,4 +478,9 @@ func TestKVWhatIfSuggestsGPUOnlyWhenMemoryActuallyFits(t *testing.T) {
 	if got := m.kvPlacementSuggestion(s, meta, 4096*mib, 0, guests, original, devices, measurements); len(got) != 1 || got[0].Kind != "kv_q8_0" {
 		t.Fatalf("missing KV-only recommendation: %+v", got)
 	}
+}
+
+func (m *Manager) chooseRPC(s Settings, meta local.GGUFInfo, size, hostBudget uint64, guests []RPCGuest) (clusterplan.Selection, error) {
+	selection, _, err := m.planRPC(s, meta, size, hostBudget, guests, m.placementMeasurements(s))
+	return selection, err
 }

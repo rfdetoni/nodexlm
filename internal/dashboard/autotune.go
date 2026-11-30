@@ -2,13 +2,9 @@ package dashboard
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -282,16 +278,7 @@ func (m *Manager) tuneInferenceTarget(ctx context.Context, model, node string) (
 	if fingerprint != m.benchmarkSignature(m.settings, model) {
 		return report, errors.New("settings changed during autotuning")
 	}
-	raw, err := json.Marshal(report)
-	if err != nil {
-		return report, err
-	}
-	filename := "autotune.json"
-	if node != "" {
-		// Hash the target instead of using an untrusted node ID as a path.
-		filename = fmt.Sprintf("autotune-%x.json", sha256.Sum256([]byte(node)))
-	}
-	return report, writePrivate(filepath.Join(m.dir, filename), raw)
+	return report, nil
 }
 
 func recommendLatencySettings(rows []TuneCandidate) *Settings {

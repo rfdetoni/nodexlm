@@ -783,10 +783,6 @@ class MainActivity : Activity() {
         val memoryCap = field(settings,getString(R.string.rpc_memory_cap),prefs.getInt("rpc_max_contribution_mib",0).toString())
         val memoryReserve = field(settings,getString(R.string.rpc_memory_reserve),prefs.getInt("rpc_memory_reserve_mib",0).toString())
         val cpuThreads = field(settings,getString(R.string.rpc_cpu_threads),prefs.getInt("rpc_threads",0).toString())
-        val rustTransport = CheckBox(this).apply {
-            text = getString(R.string.rpc_rust_transport)
-            isChecked = BuildConfig.RUST_RPC_ENABLED && prefs.getBoolean("rpc_rust_transport", false)
-        }
         val efficientCores = CheckBox(this).apply {
             text = getString(R.string.rpc_efficient_cores)
             isChecked = prefs.getBoolean("rpc_efficient_cores", false)
@@ -812,7 +808,6 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("rpc_dedicated_guest", false)
         }
         if (BuildConfig.RUST_RPC_ENABLED) {
-            settings.addView(rustTransport)
             settings.addView(efficientCores)
         }
         settings.addView(rpcCompression)
@@ -839,7 +834,6 @@ class MainActivity : Activity() {
                     .putInt("rpc_start_hour",from).putInt("rpc_end_hour",until)
                     .putInt("rpc_max_contribution_mib",cap).putInt("rpc_memory_reserve_mib",reserve)
                     .putInt("rpc_threads",threads)
-                    .putBoolean("rpc_rust_transport", BuildConfig.RUST_RPC_ENABLED && rustTransport.isChecked)
                     .putBoolean("rpc_efficient_cores", efficientCores.isChecked)
                     .putBoolean("rpc_compression", rpcCompression.isChecked)
                     .putBoolean("rpc_cpu_affinity", cpuAffinity.isChecked)
@@ -908,6 +902,10 @@ class MainActivity : Activity() {
     }
 
     private fun startRpcGuest() {
+        if (!BuildConfig.RUST_RPC_ENABLED) {
+            setStatus(getString(R.string.rpc_transport_unavailable))
+            return
+        }
         val token = runCatching { NodeSecrets.read(this) }.getOrDefault("")
         val id = prefs.getString("node_id","").orEmpty()
         val endpoint = prefs.getString("coordinator","").orEmpty()
@@ -928,7 +926,6 @@ class MainActivity : Activity() {
                 .putExtra(RpcGuestService.EXTRA_NODE,id)
                 .putExtra(RpcGuestService.EXTRA_NAME,prefs.getString("name",Build.MODEL) ?: Build.MODEL)
                 .putExtra(RpcGuestService.EXTRA_MODE,prefs.getString("rpc_mode", "auto") ?: "auto")
-                .putExtra(RpcGuestService.EXTRA_RUST_TRANSPORT, BuildConfig.RUST_RPC_ENABLED && prefs.getBoolean("rpc_rust_transport", false))
                 .putExtra(RpcGuestService.EXTRA_EFFICIENT_CORES, prefs.getBoolean("rpc_efficient_cores", false))
                 .putExtra(RpcGuestService.EXTRA_COMPRESSION, prefs.getBoolean("rpc_compression", false))
                 .putExtra(RpcGuestService.EXTRA_CPU_AFFINITY, prefs.getBoolean("rpc_cpu_affinity", false))

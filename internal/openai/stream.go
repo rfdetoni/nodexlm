@@ -111,12 +111,14 @@ func relayStream(ctx context.Context, w http.ResponseWriter, reader io.Reader, p
 			w.Header().Set("X-Accel-Buffering", "no")
 			*started = true
 		}
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
+		controller := http.NewResponseController(w)
+		_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		defer controller.SetWriteDeadline(time.Time{})
 		if _, err := io.WriteString(w, strings.Join(lines, "\n")+"\n\n"); err != nil {
 			return err
 		}
 		lines = nil
-		return http.NewResponseController(w).Flush()
+		return controller.Flush()
 	}
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {

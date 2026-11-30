@@ -168,7 +168,7 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("POST /v1/nodes/result/{id}", s.result)
 	mux.HandleFunc("GET /v1/nodes/jobs/{id}", s.nodeJob)
 	mux.HandleFunc("POST /v1/nodes/jobs/{id}/renew", s.nodeJob)
-	mux.HandleFunc("POST /v1/nodes/chunks/{id}", s.streamChunk)
+	mux.HandleFunc(jobStreamPattern, s.uploadJobStream)
 	if administrative {
 		mux.HandleFunc("GET /v1/nodes", s.listNodes)
 		mux.HandleFunc("GET /metrics", s.Metrics)
@@ -190,7 +190,9 @@ func (s *Server) handler(administrative bool) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != "GET" {
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			if _, pattern := mux.Handler(r); pattern != jobStreamPattern {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			}
 		}
 		mux.ServeHTTP(w, r)
 	}))
@@ -291,7 +293,7 @@ func validDevice(d protocol.Device) bool {
 		}
 	}
 	for _, gpu := range d.GPUs {
-		if len(gpu.DeviceID) > 128 || len(gpu.Name) > 128 || len(gpu.Vendor) > 80 ||
+		if len(gpu.DeviceID) > 128 || len(gpu.Name) > 128 || len(gpu.Vendor) > 80 || len(gpu.DriverVersion) > 128 ||
 			(gpu.MemoryType != "" && gpu.MemoryType != "shared" && gpu.MemoryType != "dedicated" && gpu.MemoryType != "unknown") ||
 			gpu.VRAMBytes > 1<<50 || gpu.FreeVRAMBytes > gpu.VRAMBytes ||
 			!validUsage(gpu.UsagePercent) || (gpu.VRAMUsedBytes != nil && *gpu.VRAMUsedBytes > gpu.VRAMBytes) {
@@ -424,7 +426,7 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, gpu := range req.GPUs {
-		if len(gpu.Name) > 128 || len(gpu.Vendor) > 80 ||
+		if len(gpu.Name) > 128 || len(gpu.Vendor) > 80 || len(gpu.DriverVersion) > 128 ||
 			(gpu.MemoryType != "" && gpu.MemoryType != "shared" && gpu.MemoryType != "dedicated" && gpu.MemoryType != "unknown") ||
 			gpu.VRAMBytes > 1<<50 || gpu.FreeVRAMBytes > gpu.VRAMBytes ||
 			!validUsage(gpu.UsagePercent) || (gpu.VRAMUsedBytes != nil && *gpu.VRAMUsedBytes > gpu.VRAMBytes) {
@@ -624,6 +626,10 @@ func (s *Server) result(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"status": "cancelled"})
 		return
 	}
+	if events := s.events[jid]; j.Request.Stream && out.Error == "" && (events == nil || !events.uploadComplete) {
+		fail(w, 409, "stream upload must finish before successful result")
+		return
+	}
 	if j.Kind == "decision" && out.Error == "" && (!json.Valid([]byte(out.Result)) || out.Result == "") {
 		fail(w, 400, "invalid decision JSON result")
 		return
@@ -660,32 +666,7 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	if !s.adminOK(w, r) {
 		return
 	}
-	ready := s.rpcHub.ReadyNodes()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]protocol.Device, 0, len(s.nodes))
-	now := time.Now()
-	for _, n := range s.nodes {
-		d := n.device
-		if now.Sub(d.LastSeen) > heartbeatGrace {
-			d.Status = "offline"
-		}
-		if d.Status != "offline" && s.updateDirective(d.BuildCommit).UpdateRequired {
-			d.Status = "updating"
-			d.UnavailableReason = "build_mismatch"
-		}
-		_, d.Runtime.RPCReady = ready[d.ID]
-		if d.Status == "online" {
-			if reason := n.admission.Reason(d); reason != "" {
-				d.UnavailableReason = reason
-				d.Runtime.RPCReady = false
-			}
-		}
-		d.Runtime.RPCReady = d.Runtime.RPCReady && d.Status == "online"
-		out = append(out, d)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	respond(w, 200, out)
+	respond(w, 200, s.DevicesSnapshot())
 }
 
 func validateChat(req protocol.ChatRequest) string { return protocol.ValidateChat(req) }
@@ -733,6 +714,10 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	if reason := validateChat(req); reason != "" {
 		fail(w, 400, reason)
+		return
+	}
+	if req.Stream {
+		fail(w, 400, "streaming jobs require chat completions")
 		return
 	}
 	j, err := s.queueJob(req)
@@ -995,6 +980,7 @@ func (s *Server) DevicesSnapshot() []protocol.Device {
 		d.Runtime.RPCReady = d.Runtime.RPCReady && d.Status == "online"
 		out = append(out, d)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

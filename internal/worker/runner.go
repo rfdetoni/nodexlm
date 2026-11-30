@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"math/rand"
 	"net/http"
@@ -86,10 +87,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			profile = hardware.Collect(deviceName, models)
 			profile.BuildCommit, profile.AppVersion = r.BuildCommit, r.AppVersion
 			profile.RenewableJobLease = true
-			profile.Runtime.Installed = true
-			if r.Runtime != "" {
-				profile.Runtime.Engine = r.Runtime
-				profile.Runtime.Installed = len(models) > 0
+			profile.Runtime.Engine = r.Runtime
+			if profile.Runtime.Engine == "" {
+				profile.Runtime.Engine = "llama.cpp"
 			}
 			if r.Decider != nil && r.DecisionModel != "" {
 				probeCtx, done := context.WithTimeout(ctx, 4*time.Second)
@@ -101,6 +101,7 @@ func (r *Runner) Run(ctx context.Context) error {
 				}
 				done()
 			}
+			profile.Runtime.Installed = len(models) > 0 || len(profile.DecisionModels) > 0
 			sampledAt = time.Now()
 		}
 		var response struct {
@@ -161,14 +162,24 @@ func (r *Runner) Run(ctx context.Context) error {
 			if engine, ok := r.Engine.(interface {
 				GenerateStream(context.Context, protocol.ChatRequest, func([]byte) error) error
 			}); ok {
+				reader, writer := io.Pipe()
+				stopUpload := context.AfterFunc(jobCtx, func() { reader.CloseWithError(jobCtx.Err()) })
+				uploaded := make(chan error, 1)
+				go func() {
+					err := r.Client.UploadJobStream(jobCtx, work.ID, reader)
+					reader.CloseWithError(err)
+					uploaded <- err
+				}()
 				generateErr = engine.GenerateStream(jobCtx, work.Request, func(frame []byte) error {
 					payload := bytes.TrimSpace(bytes.TrimPrefix(frame, []byte("data: ")))
-					if bytes.Equal(payload, []byte("[DONE]")) {
-						return nil
-					}
-					_, err := r.Client.Request(jobCtx, http.MethodPost, "/v1/nodes/chunks/"+work.ID, map[string]any{"data": json.RawMessage(payload)}, nil)
+					_, err := writer.Write(append(payload[:len(payload):len(payload)], '\n'))
 					return err
 				})
+				writer.CloseWithError(generateErr)
+				if err := <-uploaded; generateErr == nil {
+					generateErr = err
+				}
+				stopUpload()
 			} else {
 				generateErr = errors.New("worker engine does not support streaming")
 			}

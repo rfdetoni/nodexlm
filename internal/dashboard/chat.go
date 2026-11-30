@@ -16,21 +16,34 @@ import (
 
 // Admission is cancellable and tied to the loaded engine generation.
 func (m *Manager) withGeneration(ctx context.Context, req protocol.ChatRequest, generate func(context.Context, *local.Managed, protocol.ChatRequest) error, onTraffic ...func(*InferenceRPCTraffic)) error {
-	// Recover before emitting any response bytes. Never replay an interrupted
-	// stream or a tool call after a response may have reached the client.
+	m.mu.Lock()
+	child := m.residents[req.Model]
+	if child != nil {
+		m.mu.Unlock()
+		start := time.Now()
+		err := child.generate(ctx, req, generate)
+		m.recordGeneration(time.Since(start), err)
+		return err
+	}
+	if m.generationRequests >= max(2, 2*cap(m.admission)) {
+		m.mu.Unlock()
+		return protocol.ErrInferenceCapacity
+	}
+	m.generationRequests++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.generationRequests--
+		m.mu.Unlock()
+	}()
+
+	// Recovery runs under the same admission bound as ordinary generation.
 	if err := m.recoverPrimary(ctx, req.Model); err != nil {
 		return err
 	}
 	m.mu.Lock()
-	child := m.residents[req.Model]
 	engine, admission := m.engine, m.admission
 	m.mu.Unlock()
-	if child != nil {
-		start := time.Now()
-		err := child.withGeneration(ctx, req, generate, onTraffic...)
-		m.recordGeneration(time.Since(start), err)
-		return err
-	}
 	if engine == nil {
 		return errors.New("no model loaded")
 	}
@@ -215,11 +228,13 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("X-Accel-Buffering", "no")
 				started = true
 			}
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
+			controller := http.NewResponseController(w)
+			_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			defer controller.SetWriteDeadline(time.Time{})
 			if _, err := w.Write(frame); err != nil {
 				return err
 			}
-			return http.NewResponseController(w).Flush()
+			return controller.Flush()
 		}
 		err := d.Manager.GenerateStream(r.Context(), req, func(frame []byte) error {
 			if r.URL.Path == "/api/chat" && bytes.Equal(bytes.TrimSpace(frame), []byte("data: [DONE]")) {
@@ -275,7 +290,12 @@ func (d *Dashboard) chat(w http.ResponseWriter, r *http.Request) {
 
 func writeChatError(w http.ResponseWriter, err error) {
 	code, message := protocol.InferenceError(err)
-	reply(w, http.StatusBadGateway, map[string]string{"error": message, "code": code})
+	status := http.StatusBadGateway
+	if errors.Is(err, protocol.ErrInferenceCapacity) {
+		status = http.StatusTooManyRequests
+		w.Header().Set("Retry-After", "1")
+	}
+	reply(w, status, map[string]string{"error": message, "code": code})
 }
 
 func writeStreamError(w http.ResponseWriter, err error) {

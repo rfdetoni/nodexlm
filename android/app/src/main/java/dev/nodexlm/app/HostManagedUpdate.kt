@@ -112,7 +112,6 @@ internal object HostManagedUpdate {
                 .putExtra(RpcGuestService.EXTRA_NODE, id)
                 .putExtra(RpcGuestService.EXTRA_NAME, prefs.getString("name", Build.MODEL))
                 .putExtra(RpcGuestService.EXTRA_MODE, prefs.getString("rpc_mode", "auto"))
-                .putExtra(RpcGuestService.EXTRA_RUST_TRANSPORT, BuildConfig.RUST_RPC_ENABLED && prefs.getBoolean("rpc_rust_transport", false))
                 .putExtra(RpcGuestService.EXTRA_EFFICIENT_CORES, prefs.getBoolean("rpc_efficient_cores", false))
                 .putExtra(RpcGuestService.EXTRA_COMPRESSION, prefs.getBoolean("rpc_compression", false))
                 .putExtra(RpcGuestService.EXTRA_CPU_AFFINITY, prefs.getBoolean("rpc_cpu_affinity", false))

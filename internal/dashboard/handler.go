@@ -59,6 +59,7 @@ func (d *Dashboard) hostSnapshot() protocol.Device {
 		d.hardwareAt = time.Now()
 	}
 	host := d.hardwareReport
+	host.Runtime = d.Manager.hostRuntime()
 	host.Status = "online"
 	host.LastSeen = time.Now()
 	return host
@@ -396,15 +397,12 @@ func (d *Dashboard) Handler() http.Handler {
 			mux.ServeHTTP(w, r)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if r.URL.Path == "/v1/images/generations" {
-			mux.ServeHTTP(w, r)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/models" && r.URL.Path != "/v1/chat/completions" {
+		if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/models" &&
+			r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/images/generations" {
 			cluster.ServeHTTP(w, r)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		mux.ServeHTTP(w, r)
 	}))
 }

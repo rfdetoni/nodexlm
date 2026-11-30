@@ -70,12 +70,22 @@ func (c *Client) Request(ctx context.Context, method, path string, input, output
 		}
 		body = bytes.NewReader(raw)
 	}
+	return c.request(ctx, method, path, body, "application/json", output)
+}
+
+// UploadJobStream keeps a single authenticated request open for the generation.
+func (c *Client) UploadJobStream(ctx context.Context, id string, body io.Reader) error {
+	_, err := c.request(ctx, http.MethodPost, "/v1/nodes/jobs/"+id+"/stream", body, "application/x-ndjson", nil)
+	return err
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader, contentType string, output any) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, body)
 	if err != nil {
 		return 0, err
 	}
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	if c.NodeID != "" {

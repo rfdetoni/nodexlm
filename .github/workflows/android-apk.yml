@@ -280,7 +280,7 @@ jobs:
           if-no-files-found: ignore
       - name: Model, updater and energy policy unit tests
         working-directory: android
-        run: gradle --no-daemon --max-workers=2 :app:testDebugUnitTest
+        run: gradle --no-daemon --max-workers=2 -PnodexRustRpc=false :app:testDebugUnitTest
 
       - name: Determine APK version
         id: version

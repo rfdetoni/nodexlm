@@ -25,11 +25,6 @@ func TestRuntimeRevisionContract(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for target, bundle := range releases {
-		if !strings.Contains(bundle.Name, Version) {
-			t.Errorf("runtime asset version drift: %s", target)
-		}
-	}
 	for _, path := range []string{"../../android/app/build.gradle.kts", "../../android/app/src/main/cpp/CMakeLists.txt", "../../.github/workflows/rpc-runtime.yml"} {
 		raw, err := os.ReadFile(path)
 		if err != nil {

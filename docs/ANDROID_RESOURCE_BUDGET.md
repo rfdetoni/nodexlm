@@ -24,28 +24,24 @@ Compare same Host revision, GGUF hash, model layers, context, batch, device
 mode, thermal state and Wi-Fi. Run at least five cold and warm trials with
 screen on and off; include simultaneous native sessions and probe/upload.
 
-Use `bash scripts/android-rpc-acceptance.sh --output evidence/kotlin-idle --resource-samples 12 --resource-interval 5` and repeat with Rust enabled, plus separate inference and screen-off captures. The script records process PSS/RSS/native heap, CPU and thread observations without collecting credentials. Compare only same-device, same-workload intervals. Collect `adb shell dumpsys meminfo dev.nodexlm.app:rpc` (PSS, native heap),
+Use `bash scripts/android-rpc-acceptance.sh --output evidence/rust-idle --resource-samples 12 --resource-interval 5`. Compare against a pinned baseline APK on the same physical device, with separate inference and screen-off captures. The script records process PSS/RSS/native heap, CPU and thread observations without collecting credentials. Compare only same-device, same-workload intervals. Collect `adb shell dumpsys meminfo dev.nodexlm.app:rpc` (PSS, native heap),
 `adb shell dumpsys meminfo dev.nodexlm.app`, `adb shell top -H -b -n 1`,
 Host relay counters, free Vulkan heap, weight allocation, first-token latency,
 decode throughput and LMKD/thermal events. Test ARM32 and ARM64, Android 10/11/12
 and recent Android. No claimed percentage reduction until measured.
 
-## Experimental Rust transport
+## Rust RPC transport
 
-PR debug APKs and permanently signed main beta APKs compile Rust JNI libraries for ARMv7 and ARM64. In Settings,
-enable experimental Rust RPC and restart Guest. Kotlin remains the default;
-tagged stable builds do not include the experimental module. The Rust
-transport uses a current-thread Tokio executor with claim-driven slots,
-bounded transfer buffers allocated only for claimed streams, exact certificate
-pin and TLS handshake signature verification, HTTP/1.1 ALPN and existing
-benchmark/claim markers. Shutdown cancels asynchronous sockets; draining
-stops new connections without aborting active sessions. Android foreground
-service, telemetry, safety policy and GGML kernels remain native/Kotlin.
+Standard APKs build one Rust JNI transport for ARMv7 and ARM64. It uses
+claim-driven TLS tunnel growth, bounded buffers, exact certificate pinning,
+HTTP/1.1 CONNECT and the existing benchmark/claim markers. Shutdown cancels
+the sockets. Thermal draining stops new connections and lets claimed sessions
+finish within the existing safety window. Kotlin owns the foreground service
+and energy policy. The pinned GGML runtimes execute the graphs.
 
-For a local experimental build use `gradle -PnodexRustRpc=true :app:assembleDebug`
-after installing Rust 1.94.0 and pinned Android SDK/NDK. The Cargo.lock from the successful PR build is committed; builds use --locked.
-No production promotion until CI, TLS/protocol parity, hardware measurements
-and signing/update compatibility pass.
+Build locally with `gradle :app:assembleDebug` after installing the pinned
+Android SDK/NDK and Rust toolchain. `-PnodexRustRpc=false` is for UI and
+Host/LiteRT build jobs that intentionally omit the RPC Guest transport.
 
 ## Remaining hardware-dependent engineering
 

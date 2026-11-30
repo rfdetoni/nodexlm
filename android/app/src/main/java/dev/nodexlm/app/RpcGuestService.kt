@@ -14,7 +14,6 @@ import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
-import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -22,23 +21,16 @@ import android.os.Process
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.URI
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
-import java.util.Collections
-import java.util.concurrent.ThreadLocalRandom
-import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import kotlin.concurrent.thread
 
@@ -56,7 +48,6 @@ class RpcGuestService : Service() {
         const val EXTRA_NODE = "node"
         const val EXTRA_NAME = "name"
         const val EXTRA_MODE = "mode"
-        const val EXTRA_RUST_TRANSPORT = "rust_transport"
         const val EXTRA_EFFICIENT_CORES = "efficient_cores"
         const val EXTRA_COMPRESSION = "rpc_compression"
         const val EXTRA_CPU_AFFINITY = "rpc_cpu_affinity"
@@ -64,38 +55,26 @@ class RpcGuestService : Service() {
         private const val CHANNEL = "nodexlm_rpc_guest"
         private const val LOG = "NodexLM-RpcGuest"
 
-        private const val MAX_TUNNELS = 8
     }
 
     private lateinit var rpcSocket: String
-    private val localSockets = Collections.synchronizedSet(mutableSetOf<android.net.LocalSocket>())
     private lateinit var energyPolicy: EnergyPolicy
-    private val reconnectFailures=AtomicLong()
     private val heartbeatFailed = AtomicBoolean(false)
-    private val offlineLogged = AtomicBoolean(false)
     private val lastHeartbeatLog = AtomicLong(0L)
-    // A single shared daemon handles diagnostics for claimed (not idle) tunnels.
-    private val diagnostics = ScheduledThreadPoolExecutor(1) { task ->
-        Thread(task, "nodexlm-rpc-watchdog").apply { isDaemon = true }
-    }.apply { removeOnCancelPolicy = true }
     private val running = AtomicBoolean(false)
     private val stopSignal = java.util.concurrent.CountDownLatch(1)
-    private val tunnelPool = RpcTunnelBudget(MAX_TUNNELS)
-    @Volatile private var expandTunnels: (() -> Unit)? = null
     @Volatile private var rustStarted = false
     @Volatile private var nativeStarted = false
     @Volatile private var trellisWorker: TrellisAndroidWorker? = null
     @Volatile private var runtimeEngine = "llama.cpp"
-    private fun activeClaims(): Long = if (rustStarted) NativeRustRpc.claimed() else claimedNativeRelays.get()
+    private fun activeClaims(): Long = if (rustStarted) NativeRustRpc.claimed() else 0L
     private val stopping = AtomicBoolean(false)
     private val draining = AtomicBoolean(false)
     @Volatile private var drainReason = ""
     @Volatile private var drainStartedMs = 0L
-    private val claimedNativeRelays = AtomicLong()
     private val thermalRecovery = ThermalRecovery()
     private val thermalHeadroomWarningLogged = AtomicBoolean(false)
     private val cpuSampler = CpuUsageSampler()
-    private val sockets = Collections.synchronizedSet(mutableSetOf<Socket>())
     private var cpuLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var runtimeLease: MobileRuntimeLease? = null
@@ -117,6 +96,11 @@ class RpcGuestService : Service() {
             shutdown()
             return START_NOT_STICKY
         }
+        if (!BuildConfig.RUST_RPC_ENABLED) {
+            Log.e(LOG, "This build omits the RPC Guest transport")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!running.compareAndSet(false, true)) return START_NOT_STICKY
         val energy = getSharedPreferences("nodexlm", MODE_PRIVATE)
         adaptiveWifi = energy.getBoolean("rpc_adaptive_wifi", false)
@@ -129,7 +113,6 @@ class RpcGuestService : Service() {
         }
         val name = intent.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { Build.MODEL }
         val mode = intent.getStringExtra(EXTRA_MODE).orEmpty().ifBlank { "auto" }
-        val useRust = BuildConfig.RUST_RPC_ENABLED && intent.getBooleanExtra(EXTRA_RUST_TRANSPORT, false)
         val parsed = try { URI(endpoint) } catch (_: Exception) { null }
         if (parsed == null || parsed.scheme != "https" || parsed.host.isNullOrEmpty() || parsed.rawUserInfo != null ||
             parsed.rawQuery != null || parsed.rawFragment != null || endpoint.contains('\r') ||
@@ -140,7 +123,7 @@ class RpcGuestService : Service() {
             shutdown()
             return START_NOT_STICKY
         }
-        val host = parsed.host
+        val host = parsed.host.removeSurrounding("[", "]")
         val port = if (parsed.port > 0) parsed.port else 443
         try {
             createNotification()
@@ -240,69 +223,11 @@ class RpcGuestService : Service() {
                 // Its explicit disable switch still selects the raw marker.
                 val useCompression = runtimeEngine == "trellis" ||
                     intent.getBooleanExtra(EXTRA_COMPRESSION, false)
-                if (useRust) {
-                    check(running.get()) { "Guest stopped" }
-                    val error = NativeRustRpc.start(host, port, node, token, cert, rpcSocket,
-                        intent.getBooleanExtra(EXTRA_EFFICIENT_CORES, false),
-                        useCompression)
-                    check(error.isEmpty()) { error }
-                    rustStarted = true
-                    Log.i(LOG, "Experimental Rust RPC transport selected")
-                } else {
-                fun startTunnel(slot: Int) {
-                    thread(name = "nodexlm-rpc-tunnel-$slot", isDaemon = true) {
-                        var backoff = 1000L
-                        while (running.get()) {
-                            if (draining.get()) {
-                                sleepWhileRunning(1_000L)
-                                continue
-                            }
-                            // Avoid a TLS reconnect storm while offline. Preserve
-                            // pinned identity when the active network changes.
-                            val connectivity = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-                            if (connectivity.activeNetwork == null) {
-                                if (offlineLogged.compareAndSet(false, true)) {
-                                    RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.WARN, RuntimeEvent.HOST_NET_OFFLINE)
-                                }
-                                sleepWhileRunning(2_000L)
-                                continue
-                            }
-                            offlineLogged.set(false)
-                            var retryCeiling = 10_000L
-                            var failed = false
-                            try {
-                                connectAndRelay(slot, host, port, node, token, sslContext,
-                                    useCompression)
-                                backoff = 1000L
-                            } catch (e: SecurityException) {
-                                Log.e(LOG, "RPC Host rejected credentials; stopping Guest", e)
-                                RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.ERROR, RuntimeEvent.HOST_AUTH_FAILED)
-                                shutdown()
-                                break
-                            } catch (e: Exception) {
-                                failed = true
-                                val failures = reconnectFailures.incrementAndGet()
-                                if (failures == 1L || failures % 10L == 0L) {
-                                    RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.WARN, RuntimeEvent.HOST_RETRY, failures)
-                                }
-                                // Saturated Host relays need slower retries, not
-                                // eight synchronized attempts every second.
-                                if (e.message?.contains(" 503 ") == true) retryCeiling = 30_000L
-                                if (running.get()) Log.w(LOG, "RPC tunnel $slot: ${e.message}")
-                            }
-                            val jitter = ThreadLocalRandom.current().nextLong(0L, (backoff / 4).coerceAtLeast(250L) + 1L)
-                            sleepWhileRunning(backoff + jitter)
-                            if (failed) backoff = (backoff * 2).coerceAtMost(retryCeiling)
-                        }
-                    }
-                }
-                // Keep two standby relays; expand up to the Host's existing limit
-                // only when claimed streams require more. Never close a live relay.
-                expandTunnels = {
-                    tunnelPool.grow(claimedNativeRelays.get()).forEach(::startTunnel)
-                }
-                expandTunnels?.invoke()
-                }
+                check(running.get()) { "Guest stopped" }
+                val error = NativeRustRpc.start(host, port, node, token, cert, rpcSocket,
+                    intent.getBooleanExtra(EXTRA_EFFICIENT_CORES, false), useCompression)
+                check(error.isEmpty()) { error }
+                rustStarted = true
                 // After startup the detached GGML thread may still exit.
                 // Do not keep publishing heartbeat or reconnecting to a dead worker.
                 while (running.get()) {
@@ -343,7 +268,6 @@ class RpcGuestService : Service() {
                         if (recovered && elapsed < 90_000L) {
                             draining.set(false)
                             if (rustStarted) NativeRustRpc.setDraining(false)
-                            expandTunnels?.invoke()
                             drainReason = ""
                             thermalRecovery.reset()
                             recordGuestEvent("ready", "cooled")
@@ -574,7 +498,7 @@ class RpcGuestService : Service() {
                 .put("trellis_android_candidate", TrellisAndroidWorker.available(this))
                 .put("installed", true)
                 .put("benchmark", true)
-                .put("reconnect_failures", if (rustStarted) NativeRustRpc.failures() else reconnectFailures.get())
+                .put("reconnect_failures", if (rustStarted) NativeRustRpc.failures() else 0L)
                 .put("rpc_ready", false))
         if (percent in 0..100) device.put("battery_percent", percent)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -631,215 +555,6 @@ class RpcGuestService : Service() {
         } finally { connection.disconnect() }
     }
 
-    private fun <T : Socket> track(socket: T): T {
-        sockets.add(socket)
-        return socket
-    }
-
-    // LocalSocketImpl.close() only calls Os.close(fd) without shutdown(); on
-    // Linux AF_UNIX a blocked read() keeps the kernel file open so single-client
-    // ggml-rpc never sees EOF and hangs the next connection.
-    private fun shutdownLocalSocket(socket: android.net.LocalSocket) {
-        try { socket.shutdownOutput() } catch (_: Exception) { }
-        try { socket.shutdownInput() } catch (_: Exception) { }
-    }
-
-    private fun closeLocalSocket(socket: android.net.LocalSocket) {
-        shutdownLocalSocket(socket)
-        try { socket.close() } catch (_: Exception) { }
-    }
-
-    private fun readStatus(input: java.io.InputStream): String {
-        val result = ByteArrayOutputStream()
-        var trailer = 0
-        while (result.size() < 8192) {
-            val next = input.read()
-            if (next < 0) error("Host closed CONNECT")
-            result.write(next)
-            // Track CRLFCRLF without repeatedly copying the entire header buffer.
-            trailer = (trailer shl 8) or next
-            if (result.size() >= 4 && trailer == 0x0D0A0D0A) {
-                return result.toString(Charsets.US_ASCII.name()).lineSequence().first()
-            }
-        }
-        error("Oversized CONNECT response")
-    }
-
-    private fun connectAndRelay(slot: Int, host: String, port: Int, node: String,
-                                token: String, ssl: SSLContext, compression: Boolean) {
-        // Keep the concrete SSLSocket type: the generic socket tracker returns
-        // Socket and would erase SSL parameters/handshake APIs at compile time.
-        val remote = ssl.socketFactory.createSocket() as SSLSocket
-        track(remote)
-        try {
-            remote.keepAlive = true
-            // GGML RPC decode is round-trip latency sensitive: small control
-            // frames must not wait for Nagle/delayed-ACK on Android TLS.
-            // This is especially important for CPU-only and Wi-Fi Guests.
-            remote.tcpNoDelay = true
-            remote.connect(InetSocketAddress(host, port), 7000)
-            remote.soTimeout = 10_000
-            val params = remote.sslParameters
-            // Paired certificate pin is verified in PinnedHostTls.
-            // Do not require the original IP in the self-signed SAN.
-            params.endpointIdentificationAlgorithm = null
-            try {
-                // The native relay uses HTTP/1.1 CONNECT. Some older OEM
-                // TLS providers lack ALPN; with no ALPN HTTP/1.1 is the fallback.
-                params.applicationProtocols = arrayOf("http/1.1")
-            } catch (e: UnsupportedOperationException) {
-                Log.w(LOG, "TLS provider has no ALPN support; using HTTP/1.1 without ALPN", e)
-            }
-            remote.sslParameters = params
-            remote.startHandshake()
-            val negotiated = try { remote.applicationProtocol } catch (e: UnsupportedOperationException) {
-                Log.w(LOG, "TLS provider cannot report ALPN protocol; using HTTP/1.1", e)
-                null
-            }
-            check(negotiated.isNullOrEmpty() || negotiated == "http/1.1") {
-                "RPC requires HTTP/1.1; Host negotiated $negotiated"
-            }
-            // The RPC binary stream is not exposed until the Host returns 200
-            // and signals with a single byte that an authenticated relay is ready.
-            val request = "CONNECT /v1/nodes/rpc/tunnel HTTP/1.1\r\n" +
-                "Host: $host:$port\r\n" +
-                "Authorization: Bearer $token\r\n" +
-                "X-Nodex-Node: $node\r\n" +
-                "X-Nodex-RPC-Capabilities: directional-v1" +
-                (if (compression) ",deflate-v1" else "") + "\r\n\r\n"
-            remote.outputStream.write(request.toByteArray(Charsets.US_ASCII))
-            remote.outputStream.flush()
-            val status = readStatus(remote.inputStream)
-            if (status.contains(" 401 ") || status.contains(" 403 ")) {
-                throw SecurityException("Host denied authenticated RPC tunnel: ${status.take(80)}")
-            }
-            check(status.startsWith("HTTP/1.1 200 ") || status.startsWith("HTTP/1.0 200 ")) {
-                "Host denied RPC tunnel: ${status.take(120)}"
-            }
-            remote.soTimeout = 0
-            val marker = remote.inputStream.read()
-            if (marker == 2 || marker == 3) {
-                remote.soTimeout = 15_000
-                val input = java.io.DataInputStream(remote.inputStream)
-                repeat(2) {
-                    val length = input.readInt()
-                    require(length in 1..(1 shl 20)) { "Invalid benchmark length" }
-                    val buffer = ByteArray(16 * 1024)
-                    var remaining = length
-                    while (remaining > 0) {
-                        val n = input.read(buffer, 0, minOf(remaining, buffer.size))
-                        check(n > 0) { "Incomplete benchmark" }
-                        remote.outputStream.write(buffer, 0, n)
-                        remaining -= n
-                    }
-                    remote.outputStream.flush()
-                }
-                if (marker == 3) RpcFrameCodec.directional(input, remote.outputStream)
-                return
-            }
-            check(marker == 1 || (marker == 4 && compression)) { "Missing Host RPC relay marker" }
-            claimedNativeRelays.incrementAndGet()
-            try {
-            if (running.get() && !draining.get()) expandTunnels?.invoke()
-            RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.INFO, RuntimeEvent.HOST_TUNNEL_CLAIMED, slot.toLong())
-            Log.i(LOG, "RPC tunnel $slot claimed by Host; opening private native RPC socket")
-            val local = android.net.LocalSocket()
-            localSockets.add(local)
-            try {
-                local.connect(android.net.LocalSocketAddress(rpcSocket,android.net.LocalSocketAddress.Namespace.FILESYSTEM))
-                runCatching {
-                    local.sendBufferSize = 256 * 1024
-                    local.receiveBufferSize = 256 * 1024
-                }
-                RuntimeLogs.append(this, RuntimeRole.GUEST, RuntimeLevel.INFO, RuntimeEvent.HOST_NATIVE_CONNECTED, slot.toLong())
-                Log.i(LOG, "RPC tunnel $slot connected to native GGML RPC server")
-                val toNative = AtomicLong(0)
-                val fromNative = AtomicLong(0)
-                val activatedAt = android.os.SystemClock.elapsedRealtime()
-                // This timer observes only claimed RPC sessions. It never blocks,
-                // disconnects, or retries a legitimate slow model initialization.
-                // Report the actual first request/response bytes so a stuck HELLO
-                // can be distinguished from TLS CONNECT and an idle tunnel.
-                val watchdog = diagnostics.scheduleAtFixedRate({
-                    val sent = toNative.get()
-                    val received = fromNative.get()
-                    if (running.get() && sent > 0L && received == 0L) {
-                        Log.w(LOG, "RPC tunnel $slot: native server has not replied " +
-                            "after ${(android.os.SystemClock.elapsedRealtime() - activatedAt) / 1000}s; " +
-                            "host_to_native_bytes=$sent, native_to_host_bytes=$received")
-                    }
-                }, 20L, 30L, TimeUnit.SECONDS)
-                try {
-                    val sender = thread(name = "nodexlm-rpc-stream-up-$slot", isDaemon = true) {
-                        try {
-                            val input = local.getInputStream()
-                            val output = remote.outputStream
-                            val buffer = ByteArray(128 * 1024)
-                            val framed = if (marker == 4) RpcFrameCodec.Writer(output) else null
-                            try {
-                            while (running.get()) {
-                                val n = input.read(buffer)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                if (framed != null) framed.write(buffer, n) else output.write(buffer, 0, n)
-                                if (fromNative.getAndAdd(n.toLong()) == 0L) {
-                                    RuntimeLogs.append(this, RuntimeRole.GUEST, RuntimeLevel.INFO, RuntimeEvent.HOST_FIRST_RESPONSE, slot.toLong())
-                                    Log.i(LOG, "RPC tunnel $slot received first native response ($n bytes)")
-                                }
-                            }
-                            } finally { framed?.close() }
-                        } catch (e: Exception) {
-                            if (running.get()) Log.w(LOG, "RPC tunnel $slot native->Host relay failed", e)
-                        } finally {
-                            try { remote.close() } catch (_: Exception) { }
-                        }
-                    }
-                    try {
-                        val input = remote.inputStream
-                        val output = local.getOutputStream()
-                        val buffer = ByteArray(128 * 1024)
-                        val framed = if (marker == 4) RpcFrameCodec.Reader(input) else null
-                        try {
-                        while (running.get()) {
-                            val n = framed?.read(buffer) ?: input.read(buffer)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            output.write(buffer, 0, n)
-                            if (toNative.getAndAdd(n.toLong()) == 0L) {
-                                RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.INFO, RuntimeEvent.HOST_FIRST_REQUEST, slot.toLong())
-                                Log.i(LOG, "RPC tunnel $slot delivered first Host request to native server ($n bytes)")
-                            }
-                        }
-                        } finally { framed?.close() }
-                    } catch (e: Exception) {
-                        if (running.get()) Log.w(LOG, "RPC tunnel $slot Host->native relay failed", e)
-                    } finally {
-                        shutdownLocalSocket(local)
-                        try { remote.close() } catch (_: Exception) { }
-                        sender.join(1000)
-                    }
-                } finally {
-                    watchdog.cancel(false)
-                    val sent = toNative.get()
-                    val received = fromNative.get()
-                    if (sent > 0L || received > 0L) {
-                        RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.INFO, RuntimeEvent.HOST_TUNNEL_CLOSED, slot.toLong())
-                        Log.i(LOG, "RPC tunnel $slot closed; host_to_native_bytes=$sent, native_to_host_bytes=$received")
-                    }
-                }
-            } finally {
-                localSockets.remove(local)
-                closeLocalSocket(local)
-            }
-            } finally {
-                claimedNativeRelays.decrementAndGet()
-            }
-        } finally {
-            sockets.remove(remote)
-            try { remote.close() } catch (_: Exception) {}
-        }
-    }
-
     private fun recordGuestEvent(state: String, reason: String = "") {
         try { RpcGuestDiagnostics.record(this, state, reason) }
         catch (e: Exception) { Log.w(LOG, "Cannot persist sanitized RPC Guest state", e) }
@@ -866,16 +581,9 @@ class RpcGuestService : Service() {
     private fun shutdown(state: String = "stopped", reason: String = "service", restart: Boolean = false) {
         if (!stopping.compareAndSet(false, true)) return
         recordGuestEvent(state, reason)
-        diagnostics.shutdownNow()
         running.set(false)
         stopSignal.countDown()
-        expandTunnels = null
         if (rustStarted) runCatching { NativeRustRpc.stop() }
-        synchronized(localSockets){localSockets.forEach { closeLocalSocket(it) };localSockets.clear()}
-        synchronized(sockets) {
-            sockets.forEach { try { it.close() } catch (_: Exception) {} }
-            sockets.clear()
-        }
         synchronized(wifiGuard) {
             try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
             wifiLock = null

@@ -12,8 +12,6 @@ let catalogSearching = false;
 let catalogSearched = false;
 let downloadPollBusy = false;
 let residentModelNames=[];
-let loadingPlan=null;
-let loadingPlanModel='';
 let deviceNames=new Map();
 const displayNodeName=(id,name)=>name&&name!==id?name:deviceNames.get(id)||(id==='host'?'Host':'Guest sem nome');
 let modelFolderPath='';
@@ -382,7 +380,7 @@ async function loadModelFolder() {
 function renderLoadStatus(status){
  const box=$('loadingStatus'),runtime=status.runtime||{};
  $('loadedTopology').hidden=!!runtime.loading;$('inferenceActivity').hidden=!!runtime.loading;
- if(!runtime.loading){box.replaceChildren();loadingPlan=null;loadingPlanModel='';box.hidden=runtime.phase!=='cancelled'&&!runtime.runtime_notice;if(runtime.phase==='cancelled')box.append(el('p','','Carregamento cancelado. Nenhum modelo parcial foi mantido.'));else if(runtime.runtime_notice)box.append(el('p','muted',runtime.runtime_notice));return;}
+ if(!runtime.loading){box.replaceChildren();box.hidden=runtime.phase!=='cancelled'&&!runtime.runtime_notice;if(runtime.phase==='cancelled')box.append(el('p','','Carregamento cancelado. Nenhum modelo parcial foi mantido.'));else if(runtime.runtime_notice)box.append(el('p','muted',runtime.runtime_notice));return;}
  box.hidden=false;box.replaceChildren(el('strong','','Carregando '+(status.settings?.model||'GGUF')+' · '+String(runtime.phase||'preparando').replace(/_/g,' ')));
  box.append(action(runtime.phase==='cancelling'?'Cancelando…':'Cancelar carregamento','secondary',async()=>{const state=await api('/api/inference/cancel-load','POST',{});notice(state.phase==='ready'?'O modelo já terminou de carregar.':'Cancelamento solicitado; aguardando encerramento do runtime.');await refresh()},runtime.phase==='cancelling'));
  box.append(el('p','muted','Tempo decorrido: '+Math.floor((runtime.elapsed_seconds||0)/60)+'min '+(runtime.elapsed_seconds||0)%60+'s'));
@@ -396,7 +394,7 @@ function renderLoadStatus(status){
   box.append(el('p','muted','RPC real: '+fmt(sent)+' enviados · média '+(sent/1048576/seconds).toFixed(2)+' MiB/s.'));
   if(runtime.phase==='loading_model' && seconds>120 && (last===0 || idleFor>120))box.append(el('p','rpc-stall-warning','Sem transferência RPC recente há mais de 2 min. Verifique os túneis e logs nativos.'));
  }
- const planned=runtime.upload_plan?.nodes||((loadingPlanModel===status.settings?.model)?loadingPlan?.nodes:[])||[];
+ const planned=runtime.upload_plan?.nodes||[];
  const rows=new Map(planned.map(n=>[n.node_id||'host',n]));
  for(const [id] of channels)if(!rows.has(id))rows.set(id,{node_id:id});
  if(!rows.size){box.append(el('p','muted','Calculando distribuição das camadas…'));return}
@@ -415,13 +413,7 @@ function renderLoadStatus(status){
  }
  box.append(el('p','muted','Barras aproximadas: bytes RPC incluem protocolo e retries; cache pode evitar o envio de pesos. Conclusão confirmada somente pelo runtime.'));
 }
-async function updateLoadingPlan(status){
- if(!status.runtime?.loading || status.runtime.upload_plan || !status.settings?.model || loadingPlanModel===status.settings.model)return;
- const session=sessionEpoch,model=status.settings.model;
- loadingPlanModel=model;loadingPlan=null;
- try{const plan=await api('/api/plan');if(session!==sessionEpoch||loadingPlanModel!==model)return;loadingPlan=plan}catch(e){if(session!==sessionEpoch)return;console.warn('Placement estimate unavailable during load',e.message)}
- if(latestStatus?.runtime?.loading)renderLoadStatus(latestStatus);
-}
+
 let localModelStructure='';
 function renderLocalModels(models,status) {
  const list=$('models'),key=JSON.stringify([models,residentModelNames,status.runtime.loaded,status.runtime.model,status.runtime.loading,actionBusy]);
@@ -581,17 +573,16 @@ async function refresh(background=false){
 async function refreshSnapshot(){
  if(!token)return;
  const epoch=++refreshEpoch,session=token;
- const [status,models,nodes,cluster,resident]=await Promise.all([api('/api/status'),api('/api/models'),api('/v1/nodes'),api('/api/cluster'),api('/api/resident-models')]);
+ const [status,models,cluster,resident]=await Promise.all([api('/api/status'),api('/api/models'),api('/api/cluster'),api('/api/resident-models')]);
  if(epoch!==refreshEpoch||session!==token)return;
  renderResidentModels(resident);
  $('residentCount').textContent=resident.length;
  latestStatus=status;localModels=models;
- deviceNames=new Map([...nodes,...(cluster.devices||[])].filter(n=>n.name).map(n=>[n.id||'host',n.name]));
+ const devices=cluster.devices||[],nodes=devices.filter(n=>n.id);
+ deviceNames=new Map(devices.filter(n=>n.name).map(n=>[n.id||'host',n.name]));
  if(activityVisible())await refreshTopology();else stopActivity();
  if(epoch!==refreshEpoch||session!==token)return;
  renderLoadStatus(status);
- await updateLoadingPlan(status);
- if(epoch!==refreshEpoch||session!==token)return;
  renderNodeResources(cluster.devices,nodes);
  $('resourceRefresh').textContent='Atualizado agora · heartbeats dos Guests a cada 15 s';
  const c=cluster.resources;const names=Object.keys(cluster.rpc_guests||{}).length;$('capacity').textContent=c.online+' nós online · '+fmt(c.aggregate_budget_bytes)+' orçamento agregado estimado · '+names+' Guests RPC conectados';
@@ -884,7 +875,7 @@ function endSession(){
  sessionStorage.removeItem('nodexlm-admin');token='';sessionEpoch++;refreshEpoch++;stopActivity();
  catalogRequest?.abort();catalogRequest=null;catalogSearching=false;catalogFailure=false;catalogStructure='';catalogModels=[];catalogSearched=false;
  $('catalogSearch').disabled=false;$('catalogSearch').setAttribute('aria-busy','false');renderCatalog();
- resetBenchmarkSession();clearPairingSession();chatController?.abort();chatHistory=[];pendingApply=null;latestStatus=null;localModels=[];residentModelNames=[];chatWorkerModels.clear();setOptions('chatTarget',[['','Host · modelos residentes']],'');updateChatModelOptions();settingsInitialized=false;loadingPlan=null;loadingPlanModel='';modelFolderPath='';
+ resetBenchmarkSession();clearPairingSession();chatController?.abort();chatHistory=[];pendingApply=null;latestStatus=null;localModels=[];residentModelNames=[];chatWorkerModels.clear();setOptions('chatTarget',[['','Host · modelos residentes']],'');updateChatModelOptions();settingsInitialized=false;modelFolderPath='';
  $('secret').type='password';$('toggleSecret').textContent='Mostrar';$('toggleSecret').setAttribute('aria-pressed','false');$('toggleSecret').setAttribute('aria-label','Mostrar credencial');
  $('prompt').value='';$('overviewPrompt').value='';$('chatDocument').value='';$('chatImage').value='';$('allowExternalFallback').checked=false;
  $('imageOutput').hidden=true;$('imageOutput').src='';$('chatOutput').replaceChildren();$('chatMetrics').textContent='';
@@ -914,7 +905,7 @@ function configureBackendUI(){
 }
 $('runtimeBackend').addEventListener('change',configureBackendUI);
 bindForm('settingsForm','saveSettings',async()=>{await api('/api/settings','PUT',settingsFromForm($('modelSelect').value));notice('Configuração salva');settingsInitialized=false;await refresh()});
-bindAction('load',async()=>{loadingPlan=null;loadingPlanModel='';await api('/api/load','POST',{});notice('Carregamento iniciado; acompanhe o estado no painel.');await refresh()});
+bindAction('load',async()=>{await api('/api/load','POST',{});notice('Carregamento iniciado; acompanhe o estado no painel.');await refresh()});
 bindAction('unload',async()=>{await api('/api/unload','POST',{});notice('Modelo descarregado');await refresh()});
 // The 8-character code is a short-lived *pairing* credential, not the
 // admin bearer token nor an already-enrolled node's long-lived credential.
@@ -1104,10 +1095,9 @@ bindAction('handoffRollback',async()=>{
 });
 
 function scheduleClusterRefresh(){
- const active=Boolean(latestStatus?.runtime?.loading||latestStatus?.runtime?.in_flight||latestStatus?.download?.status==='downloading'||pairingTimerActive);
+ const active=Boolean(latestStatus?.runtime?.loading||latestStatus?.runtime?.in_flight||latestStatus?.download?.status==='downloading');
  setTimeout(()=>{if(token&&!$('app').hidden&&!document.hidden)guard(()=>refresh(true)).finally(scheduleClusterRefresh);else scheduleClusterRefresh()},active?10000:25000);
 }
-const pairingTimerActive=false;
 scheduleClusterRefresh();
 // Poll only transfer status during downloads, avoiding full cluster refresh each second.
 setInterval(async()=>{
