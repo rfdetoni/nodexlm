@@ -249,7 +249,7 @@ jobs:
             echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
             echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
           } >> "$GITHUB_ENV"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/nodexlm-ccache
           key: android-native-v1-${{ runner.os }}-ndk27-${{ hashFiles('internal/llamaruntime/revision.json', 'internal/llamaruntime/patches/unix-rpc.patch', 'internal/llamaruntime/patches/arm32-rpc-wire.patch', 'android/app/src/main/cpp/**', 'android/app/build.gradle.kts', 'scripts/apply-rpc-patch.cmake', 'scripts/build-android-trellis-candidate.sh', 'internal/llamaruntime/patches/trellis-*.patch', 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp') }}
