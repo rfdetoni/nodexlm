@@ -48,7 +48,7 @@ jobs:
           ccache --set-config=base_dir="$RUNNER_TEMP"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ccache
           key: trellis-cpu-v1-${{ runner.os }}-${{ hashFiles('scripts/install-trellis-runtime.sh', 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp', 'internal/llamaruntime/patches/trellis-parallel-rpc-loader.patch') }}
