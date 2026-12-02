@@ -67,6 +67,11 @@ def capture(browser, url, token, output, label, viewport):
             # Keep screenshots readable and never expose the temporary secret.
             if token in page.locator("body").inner_text():
                 raise RuntimeError("Credential appeared in visible text")
+            if slug == "chat":
+                for selector in ("#chatModel", "#chatTarget"):
+                    bounds = page.locator(selector).bounding_box()
+                    if not bounds or bounds["width"] < 90:
+                        raise RuntimeError("Chat selector is too narrow: " + selector)
             page.screenshot(path=str(output / (label + "-" + slug + ".png")),
                             animations="disabled", mask_color="#263341",
                             mask=[page.locator(selector) for selector in MASKS])
