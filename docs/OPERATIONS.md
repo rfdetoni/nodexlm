@@ -93,3 +93,7 @@ nodexlm guest --backend cpu --debug
 Host e Guest gravam em `${NODEXLM_HOME:-$HOME/.nodexlm}/logs/host.log` e `guest.log`, respectivamente. Os arquivos são privados (0600 no Linux/macOS) e mantêm até dois segmentos rotativos de aproximadamente 8 MiB cada. Por padrão, somente mensagens normais aparecem no terminal. No modo debug, registram-se eventos, rotas HTTP sem query/headers/corpos e saídas do runtime nativo GGML. **Logs podem conter nomes de modelos, paths, IPs e diagnósticos sensíveis.** Revise-os antes de compartilhar e desative --debug depois de investigar.
 
 O Console agora separa Visão geral, Modelos, Inferência, Dispositivos, Diagnóstico e Chat; no desktop, o menu fica na lateral e os conteúdos extensos têm rolagem delimitada.
+
+## Documentation and visual verification
+
+See [CLI and configuration](CLI_REFERENCE.md), [installation including Docker](../INSTALL.md), and the [visual guide](GUIA_VISUAL.md). The pinned native revision, release tag, ABI and available bundles are defined by [revision.json](../internal/llamaruntime/revision.json). Historical examples must not override that manifest. The optional capture script runs the real console with an isolated empty data directory; its output is not an inference or physical hardware acceptance test.

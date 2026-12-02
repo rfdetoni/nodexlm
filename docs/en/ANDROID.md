@@ -11,3 +11,7 @@ The model library supports public Hugging Face GGUF sets. Select the original fi
 Standalone mode loads a complete local GGUF and leases jobs. It streams text chunks through the coordinator, uses standard UTF-8, honors supported sampling/stop controls and checks cancellation. This mode has its own smaller native context/output limits and does not add its whole-model memory to the distributed model.
 
 User-facing resources include English and Brazilian Portuguese. Technical backend errors can retain their original diagnostic text. Release builds require a persistent signing keystore; never commit it. A new signing identity may require reinstalling an existing APK. Validate APK signatures, 16 KiB native alignment, background restrictions and energy behavior on target devices before stable distribution.
+
+## Download and updates
+
+Install the [official beta APK](https://github.com/rfdetoni/nodexlm/releases/tag/android-debug). Despite its legacy filename, current public builds require a permanent release certificate. Old CI-debug signatures may require a one-time migration with backup; subsequent updates with the matching certificate and accepted versionCode preserve app data. Use the app's Updates screen for the beta download when available. See [Android guide](../GUIA_ANDROID.md) for background behavior and acceptance.

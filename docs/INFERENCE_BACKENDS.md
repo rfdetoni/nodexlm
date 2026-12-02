@@ -6,12 +6,14 @@
 |---|---|---|---|
 | llama.cpp | Padrão e mantido | RPC autenticado pelo NodexLM | Linux, Windows, macOS, Android conforme backend |
 | mistral.rs | **Experimental, somente Host** | **Não** usa o RPC GGML/NodexLM | Conforme binário mistral.rs instalado no Host |
-| MLC LLM | Avaliação para Android | **Não implementada** no NodeXLM | A investigar: OpenCL/Adreno/Mali |
+| Llamafile, KoboldCpp, ik_llama.cpp | Gerenciados sob demanda conforme plataforma | Somente Host no painel | CPU |
+| Ollama | Experimental, conforme plataforma | Somente Host no painel | CPU no caminho gerenciado |
+| MLC LLM | Avaliação para Android | Não implementada neste caminho | A investigar: OpenCL/Adreno/Mali |
 
 O backend não pode ser alterado com modelo carregado. Nenhum motor alternativo
 compartilha automaticamente tensores com Guests do llama.cpp. O Go permanece
 responsável pela API autenticada, coordenação, gerenciamento de modelos e ciclo
-de vida dos processos. O motor nativo roda em processo separado.
+de vida dos processos. O motor nativo roda em processo separado. Consulte `nodexlm runtimes --help` para catálogo/provisionamento da versão instalada. A disponibilidade de um motor não garante compatibilidade com um GGUF, driver ou cluster misto.
 
 ## Habilitar mistral.rs (opt-in)
 
@@ -111,7 +113,7 @@ pareamento do Host. A política de segurança do processo local continua a mesma
 ## Carregamento paralelo de pesos (Linux RPC)
 
 O NodexLM mantém o arquivo GGUF no Host e utiliza RPC autenticado para
-distribuir seus tensores. No runtime nativo verificado **r2**, carregamentos
+distribuir seus tensores. Nos runtimes nativos com suporte a upload paralelo (veja o [manifesto](../internal/llamaruntime/revision.json)), carregamentos
 distribuídos com dois ou mais dispositivos RPC habilitam
 `NODEXLM_PARALLEL_RPC_UPLOAD=1` automaticamente. O patch implementa
 **um worker persistente por dispositivo** e limita a quatro destinos
@@ -126,9 +128,7 @@ simultâneos, com apenas um tensor pendente por worker.
 - **Isolamento:** um dispositivo lento não bloqueia o envio simultâneo
   para outros, embora um erro definitivo em um Guest ainda invalide a
   carga distribuída.
-- **Compatibilidade:** r1 e r2 usam o mesmo protocolo RPC b12255.
-  O bundle nativo r2 tem SHA-256 fixado e é instalado em cache separado;
-  outras plataformas continuam utilizando seus bundles já verificados.
+- **Compatibilidade:** use a mesma revisão e ABI nativa nos dois lados; os bundles publicados têm hashes fixados no manifesto. Não reutilize um bundle histórico só porque o nome termina em r2.
 - **Fallback:** em builds sem patch (ou com apenas um Guest), o fluxo
   sequencial original é mantido. Para diagnosticar diferenças de
   estabilidade ou desempenho, inicie o Host com
@@ -161,3 +161,11 @@ envia esse campo no SSE, sem misturá-lo à resposta final ou ao
 histórico da conversa. Modelos que não suportam reasoning podem
 ignorar as opções; elas não garantem uma quantidade exata de
 raciocínio nem o mesmo comportamento entre modelos.
+
+## Trellis, outros runtimes e critérios de aceitação
+
+O caminho Trellis RPC é experimental, protegido por `NODEXLM_EXPERIMENTAL_TRELLIS_RPC=1` e exige build com metadados de commit válidos e Guests compatíveis. GPU Trellis possui restrições adicionais; Android GPU não é admitido por esse caminho no código atual. A seleção não transforma um motor alternativo em Guest GGML. Comece no stock, consulte a revisão instalada e use benchmark controlado antes de habilitar candidatos.
+
+Para workers de modelo inteiro, consulte `nodexlm guest --help` (opções `--engine`, `--inference-endpoint`, `--model`). Para runtime gerenciado, a CLI oferece `nodexlm runtimes provision --engine llamafile` quando suportado. Não instale um motor alternativo esperando que divida camadas com o stock.
+
+Use [CLI](CLI_REFERENCE.md#modelos-e-runtimes), [guia visual](GUIA_VISUAL.md) e [diagnóstico](GUIA_DIAGNOSTICO.md) para operar e medir.

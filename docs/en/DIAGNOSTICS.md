@@ -11,3 +11,7 @@ Before benchmarking, stop inference and unload resident models for an inference 
 Set `NODEXLM_LOG_FORMAT=json` for structured process output. Request correlation uses `X-Request-ID`; worker events include `job_id`. Do not publish secrets or complete credential files when reporting a failure. Share the command, platform, revision, model metadata, redacted logs and exact failing step.
 
 Use the repository's focused Go/JS/installer checks before a code change. Real native E2E and platform bundles have separate workflows. Go cross compilation does not prove native GPU, Android hardware, Docker networking or Windows/macOS runtime behavior.
+
+## First checks
+
+Run `nodexlm version`, `nodexlm build-commit`, and `nodexlm doctor --json`. Compare native ABI against [revision.json](../../internal/llamaruntime/revision.json), not historical release names. Confirm RPC readiness before loading, and compare host-only and distributed performance with the same model/settings. Never delete credentials to fix a native library or runtime download.

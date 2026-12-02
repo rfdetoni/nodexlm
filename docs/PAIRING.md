@@ -58,3 +58,15 @@ A CLI aceita `nodexlm guest --fingerprint SHA256_COMPLETO` e `nodexlm join --fin
 No Android, o certificado importado ou já conhecido passa a restringir o próximo pareamento. Para trocar de Host deliberadamente, importe o certificado do novo Host primeiro. As leituras de certificado/JSON são limitadas; a expiração máxima anunciada também é verificada.
 
 O KDF Go usa `crypto/pbkdf2` da biblioteca padrão e conserva os vetores Android. Essas melhorias não são uma auditoria PAKE. Veja [aceite de release](RELEASE.md).
+
+## Credenciais distintas
+
+| Credencial | Uso |
+|---|---|
+| Código temporário de 8 caracteres | Cadastro do Guest; expira |
+| Convite QR | Cadastro de uso único com pin; expira |
+| Token administrativo | Console e operações de gestão |
+| NODEXLM_API_KEY | Inferência OpenAI restrita, configurada antes de iniciar o Host |
+| Identidade/credencial do Guest | Heartbeats e túneis autenticados |
+
+Use `--code -` para inserir convite no prompt quando aplicável; evite colocar segredos no histórico de shell. Para acesso remoto ao console, use o [túnel SSH](CLI_REFERENCE.md#rede-e-acesso-remoto).

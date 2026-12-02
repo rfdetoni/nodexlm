@@ -43,3 +43,7 @@ Optional `primary_node` selects the Host or a ready Guest and prioritizes its es
 ### r4 migration
 
 The stable llama.cpp v1.0.0 uses RPC 10.0; upgrade all Hosts and Guests together. The v1.0.0 release contains a nightly marker rather than binary assets, so matching NodexLM bundles are built from its exact pinned commit. The matching six bundles are published and pinned. Roll back the whole cluster to r3 together if necessary.
+
+## Console walkthrough
+
+The current console has Overview, Models, Inference, Devices, Benchmarks, Diagnostics, Decisions (System One), Chat and Images. Start with a small local GGUF, then compare the same workload after adding RPC-ready Guests. See the [visual guide and capture tool](../GUIA_VISUAL.md) and [CLI reference](../CLI_REFERENCE.md).
