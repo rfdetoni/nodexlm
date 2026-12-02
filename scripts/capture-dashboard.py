@@ -17,7 +17,8 @@ VIEWS = (
     ("benchmark", "Benchmarks"), ("observability", "Diagnóstico"),
     ("decisions", "Decisões"), ("chat", "Chat"), ("images", "Imagens"),
 )
-MASKS = ("#secret", "#pairingSession", "#modelFolder", "#nodeResourceCards",
+MASKS = ("#secret", "#pairingSession", "#modelFolder",
+         ".resource-node-head strong",
          "#handoffCert", "#handoffUrl", "#pairQRHost")
 
 
@@ -32,7 +33,7 @@ def wait_ready(proc, url):
         if proc.poll() is not None:
             raise RuntimeError("Temporary Host exited before readiness")
         try:
-            with urllib.request.urlopen(url, timeout=1) as response:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=1) as response:
                 if response.status == 200:
                     return
         except OSError:
@@ -56,10 +57,12 @@ def capture(browser, url, token, output, label, viewport):
         page.locator("#secret").fill(token)
         page.locator("#loginSubmit").click()
         page.locator("#app").wait_for(state="visible")
-        for slug, _title in VIEWS:
+        page.wait_for_function("document.getElementById('nodeCount').textContent !== '—'")
+        page.wait_for_function("!document.getElementById('loginSubmit').disabled")
+        for slug, title in VIEWS:
             page.locator("#nav-" + slug).click()
             page.locator("#view-" + slug).wait_for(state="visible")
-            page.locator("#workspaceTitle").wait_for(state="visible")
+            page.wait_for_function("(title) => document.getElementById('workspaceTitle').textContent === title", arg=title)
             page.evaluate("window.scrollTo(0, 0); document.getElementById('consoleMain')?.scrollTo(0, 0)")
             # Keep screenshots readable and never expose the temporary secret.
             if token in page.locator("body").inner_text():
@@ -74,10 +77,14 @@ def capture(browser, url, token, output, label, viewport):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--chromium-executable", type=Path,
+                        help="Use an installed Chromium/Chrome instead of Playwright browser")
     parser.add_argument("--output", default=Path("docs/screenshots"), type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     output = args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise RuntimeError("Output must be empty; choose a new directory")
     output.mkdir(parents=True, exist_ok=True)
     from playwright.sync_api import sync_playwright
 
@@ -106,7 +113,10 @@ def main():
             try:
                 wait_ready(proc, url)
                 with sync_playwright() as playwright:
-                    browser = playwright.chromium.launch()
+                    browser = playwright.chromium.launch(
+                        executable_path=str(args.chromium_executable.resolve(strict=True))
+                        if args.chromium_executable else None,
+                        args=["--no-proxy-server"])
                     try:
                         capture(browser, url, token, output, "desktop",
                                 {"width": 1440, "height": 1000})
@@ -131,7 +141,11 @@ def main():
             index += ["### " + title, "",
                       "![" + title + "](" + label + "-" + slug + ".png)", ""]
     (output / "README.md").write_text("\n".join(index), encoding="utf-8")
-    print("Captured 20 screenshots in", output)
+    expected = {label + "-" + slug + ".png" for label in ("desktop", "mobile")
+                for slug, _ in (("login", "Login"),) + VIEWS}
+    if {p.name for p in output.glob("*.png")} != expected:
+        raise RuntimeError("Incomplete screenshot collection")
+    print("Captured", len(expected), "screenshots in", output)
 
 
 if __name__ == "__main__":

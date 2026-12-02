@@ -1,6 +1,6 @@
 # CLI, configuração e operação
 
-[Índice](DOCUMENTATION.md) · [Instalação](../INSTALL.md) · [Diagnóstico](GUIA_DIAGNOSTICO.md)
+[English](en/CLI.md) · [Índice](DOCUMENTATION.md) · [Instalação](../INSTALL.md) · [Diagnóstico](GUIA_DIAGNOSTICO.md)
 
 Use `nodexlm help` e `nodexlm <comando> --help` na versão instalada. Exemplos abaixo usam os comandos da CLI e os padrões do Host; não execute todos em sequência sem avaliar o propósito.
 

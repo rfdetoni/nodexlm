@@ -46,4 +46,4 @@ The stable llama.cpp v1.0.0 uses RPC 10.0; upgrade all Hosts and Guests together
 
 ## Console walkthrough
 
-The current console has Overview, Models, Inference, Devices, Benchmarks, Diagnostics, Decisions (System One), Chat and Images. Start with a small local GGUF, then compare the same workload after adding RPC-ready Guests. See the [visual guide and capture tool](../GUIA_VISUAL.md) and [CLI reference](../CLI_REFERENCE.md).
+The current console has Overview, Models, Inference, Devices, Benchmarks, Diagnostics, Decisions (System One), Chat and Images. Start with a small local GGUF, then compare the same workload after adding RPC-ready Guests. See the [visual guide and capture tool](VISUAL_GUIDE.md) and [CLI reference](CLI.md).

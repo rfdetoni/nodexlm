@@ -70,7 +70,7 @@ Abra a tela que deseja capturar antes de executar. Revise códigos, QR, IP, nome
 
 ## 12. Gerar capturas reais automaticamente (desktop e mobile Web)
 
-O script [capture-dashboard.py](../scripts/capture-dashboard.py) usa o binário real e Chromium via Playwright. Ele inicia um Host temporário em loopback, com diretório vazio, credenciais descartáveis e sem carregar modelos; captura o estado inicial de login e das nove áreas do console em desktop (1440×1000) e mobile (390×844). As imagens representam a instalação inicial, não um cluster ativo. Não adiciona dependência ao aplicativo nem workflow de CI.
+O script [capture-dashboard.py](../scripts/capture-dashboard.py) usa o binário real e Chromium via Playwright. Ele inicia um Host temporário em loopback, com diretório vazio, credenciais descartáveis e sem carregar modelos; captura o estado inicial de login e das nove áreas do console em desktop (1440×1000) e mobile (390×844). As imagens representam a instalação inicial, não um cluster ativo. Não adiciona dependência ao aplicativo. O workflow de documentação visual é isolado, sob demanda ou em mudanças do gerador.
 
 Na raiz do repositório, Linux/macOS:
 
@@ -85,6 +85,12 @@ python scripts/capture-dashboard.py --binary ./nodexlm --output docs/screenshots
 
 No Windows, compile `nodexlm.exe`, ative `.venv-docs\Scripts\Activate.ps1` (ou invoque o Python da venv diretamente) e passe `--binary .\nodexlm.exe`.
 
-O script gera PNGs e um índice Markdown em `docs/screenshots/README.md` (quando executado). As áreas com caminho local, credenciais/pareamento e dados de hardware por dispositivo são mascaradas. As capturas registram o viewport inicial de cada tela; para seções abaixo da dobra, capture também manualmente após rolar. Revise visualmente todas as imagens antes de adicioná-las ao Git; use uma máquina/VM descartável e sem outros serviços NodexLM ativos. Se precisar mostrar um modelo carregado, faça captura manual separada em ambiente de teste e identifique hardware/modelo/versão e eventuais anonimizações.
+O script gera PNGs e um índice Markdown em `docs/screenshots/README.md` (quando executado). Caminhos locais, credenciais/pareamento e nomes dos dispositivos são mascarados; métricas visíveis correspondem ao Host descartável. As capturas registram o viewport inicial de cada tela; para seções abaixo da dobra, capture também manualmente após rolar. Revise visualmente todas as imagens antes de adicioná-las ao Git; use uma máquina/VM descartável e sem outros serviços NodexLM ativos. Se precisar mostrar um modelo carregado, faça captura manual separada em ambiente de teste e identifique hardware/modelo/versão e eventuais anonimizações.
 
-**Estado da documentação:** as capturas binárias não fazem parte desta revisão até que o script seja executado e suas saídas verificadas. O guia continua utilizável sem imagens. Não publique PNGs fictícios nem links quebrados.
+### Capturas via GitHub Actions
+
+No [workflow Documentation screenshots](https://github.com/rfdetoni/nodexlm/actions/workflows/docs-screenshots.yml), escolha uma execução aprovada e baixe o artefato `nodexlm-docs-screenshots` (retenção de 14 dias). O job compila apenas o Host Go e usa o Chromium instalado no runner, quando disponível. Não baixa GGUFs, não recompila runtimes nem APKs e não escreve no repositório. Para executar manualmente, use Run workflow quando o workflow estiver na branch padrão. O diretório de saída local deve estar vazio; para reutilizar Chromium instalado, passe `--chromium-executable /caminho/chromium`.
+
+**Estado da documentação:** os PNGs só devem ser adicionados após execução e revisão visual. O guia continua utilizável sem imagens. Não publique PNGs fictícios nem links quebrados.
+
+[English visual guide](en/VISUAL_GUIDE.md).

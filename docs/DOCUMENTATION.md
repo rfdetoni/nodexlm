@@ -1,6 +1,6 @@
 # Documentação do NodexLM
 
-[README](../README.md) · [English](../README.en.md) · [Releases](https://github.com/rfdetoni/nodexlm/releases)
+[README](../README.md) · [English index](en/INDEX.md) · [Releases](https://github.com/rfdetoni/nodexlm/releases)
 
 ## Comece aqui
 

@@ -28,7 +28,7 @@ nodexlm host
 
 Android 10+: [official signed beta APK](https://github.com/rfdetoni/nodexlm/releases/tag/android-debug). The public tag and filename retain the historical debug name, but publication requires the permanent release signing identity. ARMv7 supports CPU; ARM64 can attempt compatible Vulkan. On Linux, the repository also provides `docker compose up --build -d` with persistent storage and host networking (CPU example).
 
-See [installation](INSTALL.md) for channels, integrity, updates and Docker. Alternatively build with the Go version in `go.mod`:
+See [installation](docs/en/INSTALL.md) for channels, integrity, updates and Docker. Alternatively build with the Go version in `go.mod`:
 
 ```sh
 go build -o nodexlm ./cmd/nodexlm
@@ -80,4 +80,4 @@ Release signing, the immutable Homebrew/WinGet preview, and physical-device acce
 
 In **Models**, download or import a small GGUF; in **Inference**, save a conservative llama.cpp configuration, load without distribution and test **Chat**. Then pair a desktop/Android Guest, confirm RPC readiness in **Devices**, unload, enable distribution, save and reload. Compare identical workloads with and without Guests. Speed and Capacity strategies optimize different objectives; integrated GPU and system memory must not be added blindly.
 
-[Documentation index](docs/DOCUMENTATION.md) · [Visual walkthrough and real screenshot generator](docs/GUIA_VISUAL.md) · [CLI and configuration reference](docs/CLI_REFERENCE.md) · [Runtime manifest](internal/llamaruntime/revision.json). Alternative inference engines do not automatically share GGML layers. The visual and CLI guides are currently Portuguese, with English navigation here.
+[Documentation index](docs/en/INDEX.md) · [Visual walkthrough and real screenshot generator](docs/en/VISUAL_GUIDE.md) · [CLI and configuration reference](docs/en/CLI.md) · [Runtime manifest](internal/llamaruntime/revision.json). Alternative inference engines do not automatically share GGML layers. Portuguese guides are available from [the PT-BR index](docs/DOCUMENTATION.md).
