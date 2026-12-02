@@ -30,3 +30,13 @@ A CLI e o painel usam o mesmo núcleo Go de catálogo/download. O Android usa um
 Modelos privados, arquivos GGUF fragmentados e recursos adicionais podem exigir integração específica. Não trate uma recomendação de memória como garantia de execução.
 
 Veja [Model Hub técnico](MODEL_HUB.md) e [MoE](MOE.md).
+
+## Checklist antes de carregar
+
+- Confira arquitetura/modelo no runtime escolhido; um arquivo GGUF válido não implica suporte para todos os tipos de tensor.
+- Modelos divididos: mantenha todas as partes com os nomes originais e selecione a primeira (`-00001-of-0000N.gguf`). Não renomeie shards arbitrariamente.
+- Q4_K_M é um ponto de partida frequente, não uma garantia de qualidade ou execução. Pesos, contexto, KV e buffers competem por memória.
+- Para comparar performance, mantenha arquivo/hash, contexto, batch, prompt, limite de saída e configuração fixos. Não compare tokens/s de modelos/quantizações diferentes como se fossem equivalentes.
+- A biblioteca também permite importar um diretório do Host; hardlink é adequado apenas no mesmo filesystem e para arquivos confiáveis e imutáveis.
+
+Downloads interrompidos podem retomar quando o servidor fornece validadores adequados. O arquivo parcial não deve ser tratado como modelo completo. Consulte [operações](OPERATIONS.md#downloads) e [diagnóstico](GUIA_DIAGNOSTICO.md).

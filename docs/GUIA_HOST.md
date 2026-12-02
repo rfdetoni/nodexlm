@@ -64,7 +64,7 @@ Acesse o Console Web na porta escolhida, usando os menus funcionais. O log não 
 
 A tela **Dispositivos** mostra cartões de recursos atualizados aproximadamente
 a cada 5 segundos, enquanto a aba estiver aberta. Guests RPC Go e Android
-enviam amostras por heartbeats autenticados a cada 15 segundos, sem nova porta
+enviam amostras por heartbeats autenticados periódicos, sem nova porta
 ou credencial. O Host recolhe suas próprias métricas quando consultado.
 
 - **CPU %**: uso total do dispositivo entre leituras de contadores do sistema.
@@ -84,3 +84,19 @@ Dispositivos offline não exibem valores antigos como leituras atuais.
 Durante o carregamento, **Cancelar carregamento** solicita o encerramento real do processo nativo pela API administrativa. O painel mantém estado cancelando até o cleanup; arquivos GGUF permanecem intactos. Não cancela benchmark/autotune/microbenchmark. Ctrl+C no CLI cancela o contexto do serviço.
 
 A área Topologia carregada usa os argumentos do runtime que efetivamente iniciou, com faixas/bytes estimados por camadas (metadados GGUF quando disponíveis). Atividade é amostrada a cada 200 ms, por demanda, somente no workspace Inferência visível e quando há geração admitida; janela de 2 s, participação de bytes RPC (não utilização de GPU). Host inferido apenas sem delta remoto comparável; fase desconhecida em fluxos sem primeiro evento observado. O Chat mostra bytes por Guest da resposta quando disponíveis. Não é rastreamento por token.
+
+## Estratégia de distribuição e configuração inicial
+
+Comece com o motor llama.cpp, contexto de 2048 tokens, GPU automática ou CPU para diagnóstico, um slot, batch e microbatch no padrão, F16 para KV e especulação desligada. São valores iniciais de teste, não uma receita ideal para todo modelo.
+
+1. Em **Inferência**, selecione o GGUF e salve os ajustes.
+2. Carregue o modelo sem distribuição e registre TTFT e decode de uma conversa curta.
+3. Descarregue; confirme RPC conectado nos dispositivos; habilite distribuição e selecione **Velocidade** ou **Capacidade**.
+4. Salve, clique **Ver plano** e examine estimativas; carregue e acompanhe a topologia efetiva.
+5. Compare com o mesmo modelo/prompt/contexto. Velocidade pode manter o modelo no Host; Capacidade pode usar mais Guests para caber na memória, mas não garante ganho de tokens/s.
+
+O planejador de velocidade só prefere um Guest inteiro quando há benchmark comparável suficiente; não force nós lentos só para aumentar a quantidade de aparelhos. Não altere runtime com modelos residentes.
+
+## Todas as telas
+
+O [guia visual](GUIA_VISUAL.md) cobre Visão geral, Modelos, Inferência, Dispositivos, Benchmarks, Diagnóstico, Decisões, Chat e Imagens, incluindo o procedimento de captura do painel real. Para API, configure uma credencial de inferência separada ([OpenAI](OPENAI_COMPATIBILITY.md)).

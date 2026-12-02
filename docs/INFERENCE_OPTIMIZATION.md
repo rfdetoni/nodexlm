@@ -51,7 +51,7 @@ do llama-server:
 | Reuso parcial de KV/prompt | 0 (desligado), 1–4096 | `--cache-reuse`, tenta reutilizar trechos em prompts similares; requer prompt caching |
 | Cache MoE calculado na CPU | 0–1 | `--moe-cache-cpu-share` define fração dos misses executada na CPU em vez de carregar expert por PCIe; exige `--moe-cache-mib` e MoE em RAM |
 
-As opções de ajuste nativo são **opt-in** e foram verificadas contra a CLI da revisão `940a30ee3b5593e1a66fe0aadc3b731989022552` fixada no repositório. Não são kernels do Basalt e não implementam a migração adaptativa de especialistas; aproveitam controles nativos do llama.cpp. No modo mistral.rs, permanecem incompatíveis.
+As opções de ajuste nativo são **opt-in**; a validação inicial ocorreu na revisão histórica `940a30ee3b5593e1a66fe0aadc3b731989022552`. Consulte [o manifesto atual](../internal/llamaruntime/revision.json) e repita o benchmark ao mudar de revisão. Não são kernels do Basalt e não implementam a migração adaptativa de especialistas; aproveitam controles nativos do llama.cpp. No modo mistral.rs, permanecem incompatíveis.
 
 Para uma RTX 2060 de 6 GiB, comece com cache MoE 0 e CPU share 0, reserve VRAM para pesos e KV, e aumente o cache em pequenos passos somente com telemetria livre. Em nós RPC heterogêneos, o cache MoE pode ser dividido entre GPUs e a melhoria não está garantida. O retorno do `/api/plan` é estimativa, não um teste físico.
 
@@ -75,7 +75,7 @@ O flag n-gram correto na revisão fixada é
 `--spec-ngram-simple-size-m` (não `--spec-draft-n-max`, que pertence ao
 draft GGUF). O E2E `scripts/e2e-rpc.py` verifica carregamento e geração
 combinando n-gram e RPC; resultado ainda precisa ser observado no bundle
-b12255/r3. Se incompatível, o load falha explicitamente, sem fallback silencioso.
+da mesma revisão fixada. Se incompatível, o load falha explicitamente, sem fallback silencioso.
 
 ## Cache nativo de tensores RPC — opt-in
 
@@ -112,9 +112,9 @@ o conteúdo armazenado no disco dele. O Android não recebeu essa opção.
 
 A revisão do llama.cpp fica fixada em `internal/llamaruntime/revision.json` e os hashes SHA-256 em `internal/llamaruntime/revision.json`. Ao mudar de revisão, os pares Host/Guest RPC devem ser recompilados juntos (inclusive o patch Unix) e os novos binários publicados e verificados antes de preencher `published`. Enquanto os novos hashes não forem publicados, `EnsureDistributed` tenta a compilação local da mesma revisão. **Não é permitido reutilizar bundles publicados de revisões antigas**. Android compila sua própria biblioteca C++ na revisão fixada e precisa de testes físicos específicos.
 
-## Runtime RPC b12255/r3
+## Runtime RPC e histórico dos WPs
 
-O bundle fixado para estes WPs é `nodexlm-rpc-b12255-r3`; a revisão, os hashes e os patches permanecem inalterados. O cache de instalação é separado por tag. Upload paralelo é ativado apenas nos bundles verificados, não representa ganho garantido no decode.
+Os WPs originalmente usavam o bundle histórico `nodexlm-rpc-b12255-r3`. A revisão ativa, ABI e hashes são os definidos em [revision.json](../internal/llamaruntime/revision.json). O cache de instalação é separado por tag. Upload paralelo é ativado apenas nos bundles verificados, não representa ganho garantido no decode.
 
 ## Microbenchmark RPC por dispositivo (WP3)
 
@@ -154,8 +154,8 @@ A preferência `primary_node` (vazio/auto, host ou ID do Guest conectado) maximi
 
 A coleta de cluster com 2–10 rodadas usa `/api/bench/inference-series`: mantém os argumentos nativos do primeiro load, descarrega entre rodadas, revalida budgets/topologia e rejeita séries incompatíveis. Rede medida antes da série (baseline compartilhado), contadores RPC antes/depois de cada rodada. A API antiga de medição única continua compatível.
 
-## Migração r4
+## Histórico de migração r4/r5/r6 (não é a versão atual)
 
 A v1.0.0 estável do llama.cpp usa RPC 10.0 e remove APIs obsoletas. A release contém apenas um marcador nightly, por isso os binários NodexLM devem ser compilados a partir do commit fixado, validados e ter hashes próprios publicados. Não misturar runtime r3 e r4: atualizar Host, todos os Guests desktop e Android juntos. O preflight rejeita protocolo incompatível antes de enviar tensores. Para rollback, reinstalar o conjunto completo r3. Os seis bundles r4 foram publicados e fixados no manifesto após aprovação dos testes.
 
-`NODEXLM_RPC_BATCH_COMMANDS=1` enables bounded native response-free command coalescence, introduced in the verified `r5` desktop runtime and preserved in the active `r6` runtime (`internal/llamaruntime/revision.json`). Off by default; physical A/B is still required. Six exact `r5` archives were published from four Linux/macOS jobs in run 45676896194 and two successful Windows jobs in run 45682915825, with identical native patches; the active `r6` release adds parallel RPC tensor uploads while keeping the RPC wire at 10.0.
+`NODEXLM_RPC_BATCH_COMMANDS=1` enables bounded native response-free command coalescence, introduced in the verified `r5` desktop runtime and preserved in the historical `r6` runtime (`internal/llamaruntime/revision.json`). Off by default; physical A/B is still required. Six exact `r5` archives were published from four Linux/macOS jobs in run 45676896194 and two successful Windows jobs in run 45682915825, with identical native patches; the historical `r6` release adds parallel RPC tensor uploads while keeping the RPC wire at 10.0.

@@ -24,3 +24,7 @@ Network echo uses one idle TLS tunnel per pair (one warmup and one to three meas
 
 
 Experimental CUDA: `nodexlm guest --backend cuda` selects an initialized CUDA device, never silently falls back to CPU. Linux can compile the pinned matching pair with a compatible installed CUDA toolkit, CMake and compiler; first build may be expensive. On other systems use `--rpc-bin` with a matching native binary. For multiple GPUs, select explicitly with `--rpc-device` or `CUDA_VISIBLE_DEVICES`; automatic per-card placement and published CUDA bundles are not yet certified. Default backend selection is unchanged.
+
+## Install and verify
+
+Use the [desktop installers](../../INSTALL.md) on Linux, Windows or macOS. CLI package availability is not the same as a published native runtime. Inspect [the pinned manifest](../../internal/llamaruntime/revision.json), update all devices together, and use CPU as a troubleshooting baseline. Windows/macOS users can run the same `nodexlm guest` command from their native terminal.

@@ -119,6 +119,14 @@ function checkResponsiveLayout(html,css){
           d.querySelector('.chat-settings').open=true;
           d.querySelector('.chat-attachments').open=true;
           id('chatOutput').textContent='A'.repeat(200);
+          const model=id('chatModel'),target=id('chatTarget');
+          const modelOption=d.createElement('option');modelOption.textContent='a-very-long-model-name-without-spaces-Q4_K_M.gguf';model.append(modelOption);
+          const targetOption=d.createElement('option');targetOption.textContent='a-very-long-executor-name-without-spaces';target.append(targetOption);
+          const modelRect=model.getBoundingClientRect(),targetRect=target.getBoundingClientRect();
+          const modelLabel=model.closest('label').getBoundingClientRect(),targetLabel=target.closest('label').getBoundingClientRect();
+          check(modelRect.width>=90&&targetRect.width>=90,'chat selectors must remain usable');
+          check(modelLabel.height<=85&&targetLabel.height<=85,'chat labels must not wrap vertically');
+          check(modelRect.right<=view.getBoundingClientRect().right+2&&targetRect.right<=view.getBoundingClientRect().right+2,'chat selector outside workspace');
           const fallback=id('allowExternalFallback'),checkbox=fallback.getBoundingClientRect();
           const send=id('sendChat').getBoundingClientRect(),stop=id('stopChat').getBoundingClientRect(),clear=id('clearChat').getBoundingClientRect();
           check(checkbox.width>=16&&checkbox.width<=22&&checkbox.height>=16&&checkbox.height<=22,'checkbox must remain compact');

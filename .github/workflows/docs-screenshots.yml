@@ -1,0 +1,56 @@
+name: Documentation screenshots
+
+# Read-only screenshot capture; no native runtime or APK builds, releases or writes.
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - 'scripts/capture-dashboard.py'
+      - 'internal/dashboard/static/**'
+      - '.github/workflows/docs-screenshots.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nodexlm-docs-screenshots-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build only the Go Host
+        run: go build -o "$RUNNER_TEMP/nodexlm" ./cmd/nodexlm
+      - name: Capture actual dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/docs-venv"
+          "$RUNNER_TEMP/docs-venv/bin/python" -m pip install playwright==1.56.0
+          browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          args=()
+          if [[ -n "$browser" ]]; then
+            args+=(--chromium-executable "$browser")
+          else
+            "$RUNNER_TEMP/docs-venv/bin/python" -m playwright install chromium
+          fi
+          "$RUNNER_TEMP/docs-venv/bin/python" scripts/capture-dashboard.py \
+            --binary "$RUNNER_TEMP/nodexlm" --output "$RUNNER_TEMP/nodexlm-screenshots" "${args[@]}"
+      - name: Upload screenshots for visual review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nodexlm-docs-screenshots
+          path: ${{ runner.temp }}/nodexlm-screenshots/
+          if-no-files-found: error
+          retention-days: 14

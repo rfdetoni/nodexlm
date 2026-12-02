@@ -6,9 +6,35 @@ This is experimental software for a trusted LAN/VPN. Patched POSIX runtimes use 
 
 English guides: [Host](docs/en/HOST.md), [Guest](docs/en/GUEST.md), [Android](docs/en/ANDROID.md), [models/MoE](docs/en/MODELS.md), [diagnostics](docs/en/DIAGNOSTICS.md), [pairing](docs/en/PAIRING.md).
 
-## Quick start
+## Console
 
-Build with the Go version in `go.mod`:
+![NodexLM dashboard overview](docs/screenshots/desktop-overview.png)
+
+[Visual operator guide](docs/en/VISUAL_GUIDE.md) · [Desktop and mobile screenshot gallery](docs/screenshots/README.md)
+
+## Install
+
+Linux/macOS (review the script before execution):
+
+```sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/rfdetoni/nodexlm/main/install.sh
+sh install.sh
+nodexlm version
+nodexlm host
+```
+
+Windows PowerShell:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/rfdetoni/nodexlm/main/install.ps1 -OutFile install.ps1
+& .\install.ps1
+nodexlm version
+nodexlm host
+```
+
+Android 10+: [official signed beta APK](https://github.com/rfdetoni/nodexlm/releases/tag/android-debug). The public tag and filename retain the historical debug name, but publication requires the permanent release signing identity. ARMv7 supports CPU; ARM64 can attempt compatible Vulkan. On Linux, the repository also provides `docker compose up --build -d` with persistent storage and host networking (CPU example).
+
+See [installation](docs/en/INSTALL.md) for channels, integrity, updates and Docker. Alternatively build with the Go version in `go.mod`:
 
 ```sh
 go build -o nodexlm ./cmd/nodexlm
@@ -55,3 +81,9 @@ python3 scripts/smoke.py
 Real RPC inference tests require the matching native bundle and a tiny GGUF; see `scripts/e2e-rpc.py`. They are manually dispatched or scoped to changes in the E2E workflow/browser checks to avoid routine native build minutes. Linux CPU tests do not establish Android/Vulkan or other-platform compatibility.
 
 Release signing, the immutable Homebrew/WinGet preview, and physical-device acceptance are documented in [the release guide](docs/RELEASE.md) (Portuguese). Production signing credentials, independent cryptographic review, and physical-device acceptance remain required before a stable release.
+
+## Guided operation
+
+In **Models**, download or import a small GGUF; in **Inference**, save a conservative llama.cpp configuration, load without distribution and test **Chat**. Then pair a desktop/Android Guest, confirm RPC readiness in **Devices**, unload, enable distribution, save and reload. Compare identical workloads with and without Guests. Speed and Capacity strategies optimize different objectives; integrated GPU and system memory must not be added blindly.
+
+[Documentation index](docs/en/INDEX.md) · [Visual walkthrough and real screenshot generator](docs/en/VISUAL_GUIDE.md) · [CLI and configuration reference](docs/en/CLI.md) · [Runtime manifest](internal/llamaruntime/revision.json). Alternative inference engines do not automatically share GGML layers. Portuguese guides are available from [the PT-BR index](docs/DOCUMENTATION.md).

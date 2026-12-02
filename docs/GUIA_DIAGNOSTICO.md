@@ -17,14 +17,8 @@ Esse erro significa que a biblioteca GGML compartilhada não está acessível ao
 
 1. Atualize a CLI pelo [instalador](../INSTALL.md).
 2. Encerre a execução antiga e reinicie `nodexlm guest --backend cpu`.
-3. Se persistir, procure as bibliotecas ao lado do executável RPC em `~/.nodexlm/runtimes/llama.cpp/b12255/linux-amd64/cpu-rpc/`.
-
-Caso o diretório do runtime esteja incompleto e precise recriá-lo, o comando abaixo remove **apenas** o runtime baixado, não as credenciais do Guest:
-
-```sh
-rm -rf "$HOME/.nodexlm/runtimes/llama.cpp/b12255/linux-amd64/cpu-rpc"
-nodexlm guest --backend cpu
-```
+3. Se persistir, identifique no log/doctor o diretório exato do runtime ativo sob `NODEXLM_HOME/runtimes` (a estrutura muda conforme revisão e backend).
+4. Com o Guest parado, renomeie apenas a pasta incompleta para backup e deixe o provisionador preparar novamente o runtime correspondente. Não remova um caminho histórico de outra revisão por engano.
 
 Não remova `~/.nodexlm/agent.json` como tentativa de corrigir dependências nativas.
 
@@ -52,7 +46,7 @@ Se a GPU Vulkan não aparecer, escolha **Automático** ou **Somente CPU**. ARMv7
 
 ## APK não instala ou não abre
 
-A instalação requer Android 10+ e a arquitetura adequada. Um APK com certificado debug diferente do aplicativo instalado pode falhar na atualização. A remoção da versão anterior pode apagar os dados locais. Se o aplicativo fechar ao abrir, obtenha o log:
+A instalação requer Android 10+ e a arquitetura adequada. Um APK debug histórico com certificado diferente do beta oficial exige migração única; atualizações com a mesma assinatura permanente e versionCode válido preservam dados. A remoção da versão anterior pode apagar os dados locais. Se o aplicativo fechar ao abrir, obtenha o log:
 
 ```sh
 adb logcat -c
@@ -62,7 +56,7 @@ adb logcat -d -s AndroidRuntime:E
 
 ## Modelo não carrega
 
-Confira se os Guests RPC estão conectados, se a versão do protocolo é `b12255`, se o GGUF é válido e se há memória para pesos, KV cache e buffers. Reduza o contexto ou escolha quantização menor; a soma teórica de memórias não basta para garantir o carregamento.
+Confira se os Guests RPC estão conectados, se a revisão e a ABI do protocolo correspondem ao [manifesto nativo](../internal/llamaruntime/revision.json), se o GGUF é válido e se há memória para pesos, KV cache e buffers. Reduza o contexto ou escolha quantização menor; a soma teórica de memórias não basta para garantir o carregamento.
 
 Ao abrir um problema no GitHub, envie versão, sistema, arquitetura, modo CPU/GPU, log **sem tokens** e passos para reprodução.
 
@@ -112,7 +106,7 @@ refazer o pareamento.
 
 O servidor GGML registra esse texto quando uma conexão TCP local é encerrada
 sem um comando RPC adicional. **Uma ocorrência é esperada** durante o teste de
-prontidão do Guest: a CLI abre uma conexão a `127.0.0.1:50052` e a fecha.
+prontidão do Guest: a CLI abre e fecha uma conexão local de prontidão (socket Unix ou porta loopback).
 
 Também podem surgir conexões curtas quando o `llama-server` do Host está
 consultando dispositivos RPC ao aplicar um modelo. As mensagens isoladamente
@@ -120,7 +114,7 @@ não comprovam incompatibilidade de protocolo nem erro de inferência.
 
 Se o modelo não carregar ou os Guests não processarem camadas, confira os logs
 do **Host** no momento em que aplicar o GGUF. Verifique a mensagem de erro de
-`llama-server` e se Host e Guests usam o mesmo runtime RPC `b12255`.
+`llama-server` e se Host e Guests usam a mesma revisão nativa RPC.
 Compare `nodexlm version` nos dispositivos. Não exclua credenciais ou o
 runtime apenas por esse texto; as falhas de modelo devem ser diagnosticadas
 pelo erro de carregamento, não por fechamento de socket isolado.
@@ -142,7 +136,7 @@ O padrão Linux passa a reservar 8 túneis, dentro do limite do relay.
 Para investigar protocolos e desempenho de um modelo novo, reproduza primeiro
 com um GGUF pequeno e um Guest CPU; se o mesmo `HELLO` falhar, o problema
 não depende do tamanho ou da quantização do modelo. Compare as versões do
-runtime `llama.cpp b12255` nos dois lados.
+runtime fixado nos dois lados.
 
 ## `RPC tunnel capacity reached` e `RPC tunnel refused: HTTP 503`
 
@@ -163,9 +157,9 @@ uma vez para descartar os túneis de uma versão anterior.
 
 ## Transportes e bundles atuais
 
-Os bundles r3 fixados incluem Linux amd64 CPU/Vulkan, Linux arm64 CPU, macOS arm64 Metal e Windows amd64 CPU. CPU Linux amd64 foi compilado em Ubuntu 22.04; Vulkan amd64 utiliza o ambiente Ubuntu 24.04 e exige libc/driver compatíveis. `auto` continua escolhendo CPU no Linux/Windows e Metal no macOS.
+Os bundles publicados e hashes constam de [revision.json](../internal/llamaruntime/revision.json). Consulte o manifesto da mesma revisão da CLI; a disponibilidade do binário e requisitos de libc/driver variam conforme plataforma. CPU é o ponto de partida para diagnóstico.
 
-POSIX com bundle r3 utiliza socket Unix privado. Runtimes customizados precisam anunciar suporte Unix para seleção automática; `nodexlm host --rpc-transport tcp` permite interoperabilidade explícita com runtime legado. Windows mantém TCP loopback. Não abra a porta nativa na LAN.
+POSIX com runtime compatível utiliza socket Unix privado. Runtimes customizados precisam anunciar suporte Unix para seleção automática; `nodexlm host --rpc-transport tcp` permite interoperabilidade explícita com runtime legado. Windows mantém TCP loopback. Não abra a porta nativa na LAN.
 
 Se o mDNS não estiver disponível, informe o endereço HTTPS explicitamente. UDP 46465 continua disponível; DNS-SD usa UDP 5353 e a rede pode bloquear multicast.
 
@@ -239,21 +233,18 @@ o Guest RPC antes de repetir. A seleção `Auto` pode habilitar simultaneamente
 CPU e Vulkan; os logs devem indicar se o problema é conexão TLS, socket
 Unix ou ausência de resposta do servidor nativo.
 
-A versão exibida em `runtime.version` é a revisão de llama.cpp (`b12255`),
+A versão exibida em `runtime.version` é a revisão nativa declarada,
 não o número do APK. Confirme que o APK instalado é realmente o build
 atualizado, pois duas versões distintas do NodexLM podem anunciar a mesma
 revisão de runtime.
 
-## Linux: timeout de 3 minutos ao gerar resposta com RPC
+## Linux: prazo de geração e falhas de RPC
 
 Se o chat exibir `context deadline exceeded (Client.Timeout or context
 cancellation while reading body)`, isso indica o término de uma requisição
 HTTP interna à inferência. Não prova, isoladamente, perda dos túneis RPC.
 
-O cliente HTTP do llama.cpp não deve ter prazo global fixo: a requisição de
-chat já possui contexto com prazo e cancelamento explícitos. O NodexLM usa
-até 4 minutos para chat local e até 20 minutos para chat distribuído;
-as aplicações OpenAI que se conectam ao Host podem definir um prazo próprio.
+O prazo efetivo depende da revisão, contexto da requisição e configuração do cliente. Verifique se o cancelamento veio do cliente OpenAI, gateway, Host ou runtime; não presuma que toda geração encerra após um número fixo de minutos.
 
 Antes de iniciar o modelo distribuído, o Host agora testa os comandos nativos
 `RPC_CMD_HELLO` e `RPC_CMD_DEVICE_COUNT` em cada Guest selecionado, com
@@ -298,3 +289,25 @@ Em HTTP **503**, o Host pode estar com o limite de túneis ocupado ou o nó pode
 
 
 O benchmark de rede usa um túnel TLS ocioso por par marker-2 (warmup + 1–3 pares medidos); recomenda-se quatro túneis ociosos. Com apenas um, aguarda a reconexão autenticada para medir o segundo par. Cada par tem limite de 5 s, operação inteira de 15 s. `samples` informa a quantidade real; dispersão zero com uma amostra não demonstra estabilidade. Não mede tokens/s.
+
+## Triagem rápida e comparação
+
+| Sintoma | Primeiro passo |
+|---|---|
+| Painel inacessível | Host ativo? Use loopback 8787, não HTTPS 8443 |
+| Guest não encontra Host | Verifique rede/isolamento, tente IP LAN manual |
+| Online sem RPC | Confira runtime, ABI, autenticação e logs do Guest |
+| 401/403 | Confirme identidade/credencial; re-pareie somente quando necessário |
+| 503/capacity | Verifique saturação e sessão ativa; não aumente túneis indiscriminadamente |
+| GGUF inválido/arquitetura não suportada | Verifique hash, shards, arquitetura e motor |
+| OOM/carregamento abortado | Menor contexto/modelo, reserva de RAM e GPU |
+| Cluster mais lento | Compare Host sozinho, um Guest por vez e rede medida |
+
+```sh
+nodexlm version
+nodexlm build-commit
+nodexlm doctor --json
+nodexlm nodes
+```
+
+Execute no contexto apropriado; não publique a saída integral sem revisar IDs, caminhos, fingerprint, endereços e segredos. Use [CLI](CLI_REFERENCE.md) e [Guia visual](GUIA_VISUAL.md).

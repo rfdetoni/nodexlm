@@ -192,8 +192,10 @@ th{position:sticky;top:0;background:var(--surface);color:var(--muted);font-size:
 #view-chat:not([hidden]){display:flex;flex-direction:column;flex:1;min-height:0}
 #view-chat>.grid{display:flex;flex:1;min-height:0}
 .chat-card{flex:1;min-height:0;gap:8px}
-.chat-header{display:flex;align-items:end;justify-content:space-between;gap:10px}
-.chat-header .chat-model-row{flex:1;margin:0;min-width:0}
+.chat-header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:end;gap:10px}
+.chat-header>label{min-width:0;margin:0;overflow-wrap:normal}
+.chat-header select{width:100%;min-width:0;max-width:100%}
+.chat-header>button{justify-self:end}
 #chatOutput{height:auto;flex:1;min-height:0;max-height:none}
 #chatForm{position:relative;flex:none}
 .chat-composer{position:relative;padding:10px}
@@ -217,7 +219,8 @@ th{position:sticky;top:0;background:var(--surface);color:var(--muted);font-size:
  #consoleMain:has(#view-chat:not([hidden])) .topline{margin-bottom:8px}
 }
 @media(max-width:480px){
- .chat-card{padding:8px}.chat-header{gap:6px}
+ .chat-card{padding:8px}.chat-header{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+ .chat-header>button{grid-column:1/-1}
  #clearChat{min-width:0;font-size:11px;padding:6px}
  .chat-actions>small{display:none}
  .chat-composer>.check-field small{font-size:10px}
