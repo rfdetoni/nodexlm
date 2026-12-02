@@ -19,6 +19,25 @@ The actual Web console currently uses Portuguese labels. The English names below
 
 Start with a small GGUF on the Host alone. Use conservative settings and collect a baseline. Pair desktop/Android Guests, confirm RPC-ready rather than simply online, unload, enable distribution and reload. Speed prioritizes fewer nodes/latency; Capacity prioritizes memory. The plan is an estimate; the loaded topology records what started. Alternative engines do not distribute GGML layers automatically.
 
+## Screenshots
+
+The [complete gallery](../screenshots/README.md) contains 20 actual captures of an empty isolated Host. Desktop: 1440×1000; mobile Web: 390×844. The dashboard currently uses Portuguese labels.
+
+| Screen | Desktop | Mobile Web |
+|---|---|---|
+| Login | [Open](../screenshots/desktop-login.png) | [Open](../screenshots/mobile-login.png) |
+| Overview | [Open](../screenshots/desktop-overview.png) | [Open](../screenshots/mobile-overview.png) |
+| Models | [Open](../screenshots/desktop-models.png) | [Open](../screenshots/mobile-models.png) |
+| Inference | [Open](../screenshots/desktop-inference.png) | [Open](../screenshots/mobile-inference.png) |
+| Devices | [Open](../screenshots/desktop-cluster.png) | [Open](../screenshots/mobile-cluster.png) |
+| Benchmarks | [Open](../screenshots/desktop-benchmark.png) | [Open](../screenshots/mobile-benchmark.png) |
+| Diagnostics | [Open](../screenshots/desktop-observability.png) | [Open](../screenshots/mobile-observability.png) |
+| Decisions | [Open](../screenshots/desktop-decisions.png) | [Open](../screenshots/mobile-decisions.png) |
+| Chat | [Open](../screenshots/desktop-chat.png) | [Open](../screenshots/mobile-chat.png) |
+| Images | [Open](../screenshots/desktop-images.png) | [Open](../screenshots/mobile-images.png) |
+
+![NodexLM overview](../screenshots/desktop-overview.png)
+
 ## Capture the real console
 
 The [capture script](../../scripts/capture-dashboard.py) starts a temporary isolated Host with empty state and disposable credentials. It captures login and nine workspaces at 1440×1000 and 390×844. No model or Guest is loaded. Device names, private paths and pairing regions are masked. Visible metrics belong to the disposable Host. These are initial viewport captures, not proof of hardware inference.
@@ -29,12 +48,12 @@ python3 -m venv .venv-docs
 . .venv-docs/bin/activate
 python -m pip install playwright
 python -m playwright install chromium
-python scripts/capture-dashboard.py --binary ./nodexlm --output docs/screenshots
+python scripts/capture-dashboard.py --binary ./nodexlm --output build/docs-screenshots
 ```
 
-Use an empty output directory. Pass --chromium-executable to reuse an installed browser. On Windows compile nodexlm.exe and invoke the Python executable inside the venv.
+Use an empty output directory, then review the results before replacing the checked-in screenshots. Pass --chromium-executable to reuse an installed browser. On Windows compile nodexlm.exe and invoke the Python executable inside the venv.
 
-The [Documentation screenshots workflow](https://github.com/rfdetoni/nodexlm/actions/workflows/docs-screenshots.yml) uploads the same real initial-state screenshots as the nodexlm-docs-screenshots artifact, retained 14 days. The workflow compiles only the Go Host, not native runtimes or APKs; no automatic publishing. Download a successful run and review the images before adding them to the repository.
+The [Documentation screenshots workflow](https://github.com/rfdetoni/nodexlm/actions/workflows/docs-screenshots.yml) uploads the same real initial-state screenshots as the nodexlm-docs-screenshots artifact, retained 14 days. The workflow compiles only the Go Host, not native runtimes or APKs; no automatic publishing. Download a successful run and review the images before updating the checked-in gallery. The current gallery comes from [run 46976526272](https://github.com/rfdetoni/nodexlm/actions/runs/46976526272), revision `88679224`, dated December 2, 2026.
 
 ## Native Android
 

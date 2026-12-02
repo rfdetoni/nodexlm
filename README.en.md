@@ -6,6 +6,12 @@ This is experimental software for a trusted LAN/VPN. Patched POSIX runtimes use 
 
 English guides: [Host](docs/en/HOST.md), [Guest](docs/en/GUEST.md), [Android](docs/en/ANDROID.md), [models/MoE](docs/en/MODELS.md), [diagnostics](docs/en/DIAGNOSTICS.md), [pairing](docs/en/PAIRING.md).
 
+## Console
+
+![NodexLM dashboard overview](docs/screenshots/desktop-overview.png)
+
+[Visual operator guide](docs/en/VISUAL_GUIDE.md) · [Desktop and mobile screenshot gallery](docs/screenshots/README.md)
+
 ## Install
 
 Linux/macOS (review the script before execution):

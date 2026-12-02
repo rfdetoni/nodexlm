@@ -1,7 +1,6 @@
 name: Documentation screenshots
 
-# No native model/runtime builds, APK builds or releases. The temporary staging
-# job for PR 153 has separate permissions and never executes application code.
+# Read-only screenshot capture; no native runtime or APK builds, releases or writes.
 on:
   workflow_dispatch:
   pull_request:
@@ -55,46 +54,3 @@ jobs:
           path: ${{ runner.temp }}/nodexlm-screenshots/
           if-no-files-found: error
           retention-days: 14
-
-  stage-reviewed-assets:
-    # Temporary handoff for this same-repository documentation PR only.
-    # The read-only capture job cannot write; this job only copies its PNGs.
-    if: github.event_name == 'pull_request' && github.repository == 'rfdetoni/nodexlm' && github.event.pull_request.number == 153 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'docs/complete-operator-guides'
-    needs: capture
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: nodexlm-docs-screenshots
-          path: ${{ runner.temp }}/reviewed-assets
-      - name: Stage generated PNGs on a separate branch for review
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, pathlib, shutil, struct
-          source = pathlib.Path(os.environ["RUNNER_TEMP"]) / "reviewed-assets"
-          target = pathlib.Path("docs/screenshots")
-          target.mkdir(parents=True, exist_ok=True)
-          views = ("login", "overview", "models", "inference", "cluster", "benchmark", "observability", "decisions", "chat", "images")
-          expected = {f"{kind}-{view}.png": size for kind, size in (("desktop", (1440, 1000)), ("mobile", (390, 844))) for view in views}
-          assert {p.name for p in source.iterdir()} == set(expected) | {"README.md"}
-          for name, dimensions in expected.items():
-              data = (source / name).read_bytes()
-              assert len(data) <= 2_000_000 and data[:8] == b"\x89PNG\r\n\x1a\n"
-              assert struct.unpack(">II", data[16:24]) == dimensions
-              (target / name).write_bytes(data)
-          shutil.copyfile(source / "README.md", target / "README.md")
-          PY
-          git add -- docs/screenshots/
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'docs: stage generated dashboard screenshots for review'
-          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/docs/screenshots-pr153

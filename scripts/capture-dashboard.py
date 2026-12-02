@@ -84,7 +84,7 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--chromium-executable", type=Path,
                         help="Use an installed Chromium/Chrome instead of Playwright browser")
-    parser.add_argument("--output", default=Path("docs/screenshots"), type=Path)
+    parser.add_argument("--output", default=Path("build/docs-screenshots"), type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     output = args.output.resolve()

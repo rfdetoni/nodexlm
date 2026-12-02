@@ -16,6 +16,12 @@ flowchart LR
   Host --> Disk["Modelos e configurações locais"]
 ```
 
+## Interface
+
+![Visão geral do console NodexLM](docs/screenshots/desktop-overview.png)
+
+[Guia visual com todas as telas](docs/GUIA_VISUAL.md) · [Galeria desktop e mobile](docs/screenshots/README.md)
+
 ## Instalar
 
 **Linux / macOS** (CLI + painel Web):
