@@ -21,6 +21,8 @@ import (
 
 	"github.com/rfdetoni/nodexlm/internal/config"
 	"github.com/rfdetoni/nodexlm/internal/debuglog"
+	"github.com/rfdetoni/nodexlm/internal/hardware"
+	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/process"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
@@ -35,6 +37,8 @@ type Managed struct {
 	mu                                           sync.Mutex
 	Binary, ModelPath, Alias                     string
 	Backend                                      string
+	KittComputeBackend, KittRPCKey               string
+	KittReadyStatus                              KittStatus
 	Threads, ContextTokens                       int
 	ThreadsBatch, PromptCacheMiB                 int
 	ParallelSlots                                int
@@ -272,16 +276,25 @@ func (m *Managed) ensure(ctx context.Context) error {
 		return err
 	}
 	nctx := m.ContextTokens
-	if nctx <= 0 {
+	if nctx < 0 || (nctx == 0 && m.Backend != BackendKitt) {
 		nctx = 2048
 	}
 	gpu := m.GPULayers
 	if gpu == "" {
 		gpu = "auto"
 	}
+	if m.Backend == BackendKitt && gpu != "0" && (m.KittComputeBackend == "" || m.KittComputeBackend == "auto") {
+		m.KittComputeBackend = kittruntime.SelectComputeBackend(hardware.Collect("host", nil).GPUs)
+	}
 	launch, err := m.backendLaunch(port, nctx, threads, gpu, meta)
 	if err != nil {
 		return err
+	}
+	if m.Backend == BackendKitt && launch.Binary == "" {
+		launch.Binary, err = kittruntime.Ensure(ctx, config.DefaultDir())
+		if err != nil {
+			return fmt.Errorf("KITT automatic provisioning: %w", err)
+		}
 	}
 	if EffectiveBackend(m.Backend) == BackendMistralRS && launch.Binary == "" {
 		binary, cpuOnly, err := llamaruntime.EnsureMistralRS(ctx, config.DefaultDir(), gpu == "all")
@@ -327,6 +340,20 @@ func (m *Managed) ensure(ctx context.Context) error {
 	}
 	// Keep the loopback port reserved during long provisioning. Release
 	// only immediately before the native process needs to bind it.
+	var stateDir string
+	if m.Backend == BackendKitt {
+		stateDir, err = os.MkdirTemp("", "nodexlm-kitt-state-")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if stateDir != "" {
+				_ = os.RemoveAll(stateDir)
+			}
+		}()
+		launch.Args = append(launch.Args, "--state-dir", stateDir)
+		launch.Env = append(launch.Env, "XDG_DATA_HOME="+stateDir)
+	}
 	cmd := exec.Command(launch.Binary, launch.Args...)
 	// Bundled llama.cpp binaries load libggml.so from their own directory.
 	// Without this, startup may fail even when the --help RPC probe passed.
@@ -366,6 +393,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 			cmd.Env = ollamaEnvironment(llamaruntime.NativeEnvironment(launch.Binary), launch.Env)
 		} else {
 			cmd.Env = append(llamaruntime.NativeEnvironment(launch.Binary), launch.Env...)
+			if m.Backend == BackendKitt {
+				cmd.Env = stripKittUnsafeEnv(cmd.Env)
+			}
 		}
 	}
 	process.KillWithParent(cmd)
@@ -405,6 +435,14 @@ func (m *Managed) ensure(ctx context.Context) error {
 		return err
 	}
 	endpoint.APIKey = launch.APIKey
+	if m.Backend == BackendKitt {
+		endpoint.KittExpectedAlias = m.kittAlias()
+		endpoint.KittExpectedContext = nctx
+		endpoint.KittExpectedBackend = m.KittComputeBackend
+		if gpu == "0" || endpoint.KittExpectedBackend == "auto" || endpoint.KittExpectedBackend == "" {
+			endpoint.KittExpectedBackend = "cpu"
+		}
+	}
 	timeout := launch.Timeout
 	startup, stop := m.startupContext(ctx, timeout)
 	defer stop()
@@ -436,6 +474,12 @@ func (m *Managed) ensure(ctx context.Context) error {
 			if ollama != nil {
 				m.runtimeRelease = ollama.release
 				ollama.release = nil
+			}
+			if stateDir != "" {
+				dir := stateDir
+				stateDir = ""
+				m.runtimeRelease = func() { _ = os.RemoveAll(dir) }
+				m.KittReadyStatus = endpoint.KittReadyStatus
 			}
 			m.started = cmd
 			m.processExit = exit

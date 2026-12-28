@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
+	"github.com/rfdetoni/nodexlm/internal/local"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
 
@@ -25,5 +26,9 @@ func (d *Dashboard) benchmarkMetadata() map[string]any {
 			devices = append(devices, publicBenchmarkDevice(guest, "Guest"))
 		}
 	}
-	return map[string]any{"measured_at": time.Now().UTC(), "pinned_runtime": llamaruntime.Version, "pinned_commit": llamaruntime.SourceCommit, "devices": devices, "settings": map[string]any{"backend": s.Backend, "threads": s.Threads, "threads_batch": s.ThreadsBatch, "context_tokens": s.ContextTokens, "parallel_slots": s.ParallelSlots, "gpu_layers": s.GPULayers, "host_gpu": s.HostGPU, "batch_size": s.BatchSize, "ubatch_size": s.UBatchSize, "kv_cache_type": s.KVCacheType, "flash_attention": s.FlashAttention, "rpc_native_scheduler": s.RPCNativeScheduler, "placement_strategy": s.PlacementStrategy, "distributed": s.Distributed, "speculative_mode": s.SpeculativeMode, "cache_reuse_tokens": s.CacheReuseTokens, "moe_cpu": s.MoECPU}}
+	nativeVersion, nativeCommit := llamaruntime.Version, llamaruntime.SourceCommit
+	if local.EffectiveBackend(s.Backend) == local.BackendKitt {
+		nativeVersion, nativeCommit = local.KittVersion, local.KittRevision
+	}
+	return map[string]any{"measured_at": time.Now().UTC(), "pinned_runtime": nativeVersion, "pinned_commit": nativeCommit, "devices": devices, "settings": map[string]any{"backend": s.Backend, "threads": s.Threads, "threads_batch": s.ThreadsBatch, "context_tokens": s.ContextTokens, "parallel_slots": s.ParallelSlots, "gpu_layers": s.GPULayers, "host_gpu": s.HostGPU, "batch_size": s.BatchSize, "ubatch_size": s.UBatchSize, "kv_cache_type": s.KVCacheType, "flash_attention": s.FlashAttention, "rpc_native_scheduler": s.RPCNativeScheduler, "placement_strategy": s.PlacementStrategy, "distributed": s.Distributed, "speculative_mode": s.SpeculativeMode, "cache_reuse_tokens": s.CacheReuseTokens, "moe_cpu": s.MoECPU}}
 }

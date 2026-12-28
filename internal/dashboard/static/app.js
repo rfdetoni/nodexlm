@@ -53,6 +53,14 @@ function stopActivity(){if(activityTimer!==null)clearTimeout(activityTimer);acti
 function renderTopology(activity=null){
  const area=$('loadedTopology'),topology=topologySnapshot;
  area.replaceChildren();
+ const kitt=latestStatus?.runtime?.kitt_runtime;
+ if(kitt?.state==='ready'){
+  area.append(el('p','',kitt.loaded_model+' · KITT Inference · '+kitt.backend+' · '+kitt.context_window+' tokens'));
+  const guests=latestStatus.runtime.kitt_rpc_guests||[];
+  area.append(el('p','muted',guests.length?'RPC por estágios · faixas nativas não informadas':'Execução local no Host'));
+  for(const id of guests){const node=activity?.nodes?.find(n=>n.node_id===id);area.append(el('p',node?.active?'topology-active':'muted',displayNodeName(id)+(node?.available?' · '+node.mib_per_second_window.toFixed(2)+' MiB/s':'')));}
+  return;
+ }
  if(!topology?.loaded){area.append(el('p','muted','Nenhum modelo carregado.'));return;}
  area.append(el('p','',topology.model+' · '+topology.blocks+' blocos'+(topology.aggregated?' · slots agregados':'')),el('p','muted',topology.notice));
  const bar=document.createElementNS('http://www.w3.org/2000/svg','svg');bar.setAttribute('class','loaded-split');bar.setAttribute('viewBox','0 0 1000 24');bar.setAttribute('role','img');bar.setAttribute('aria-label','Participação estimada das camadas por nó');let offset=0;
@@ -399,6 +407,17 @@ function renderLoadStatus(status){
  box.hidden=false;box.replaceChildren(el('strong','','Carregando '+(status.settings?.model||'GGUF')+' · '+String(runtime.phase||'preparando').replace(/_/g,' ')));
  box.append(action(runtime.phase==='cancelling'?'Cancelando…':'Cancelar carregamento','secondary',async()=>{const state=await api('/api/inference/cancel-load','POST',{});notice(state.phase==='ready'?'O modelo já terminou de carregar.':'Cancelamento solicitado; aguardando encerramento do runtime.');await refresh()},runtime.phase==='cancelling'));
  box.append(el('p','muted','Tempo decorrido: '+Math.floor((runtime.elapsed_seconds||0)/60)+'min '+(runtime.elapsed_seconds||0)%60+'s'));
+ if(runtime.phase==='provisioning_kitt_guests'){
+  box.append(el('p','muted','Provisionamento KITT: binário fixo e GGUF íntegro via TLS; a transferência de camadas ainda requer a cópia integral.'));
+  for(const [id,node] of Object.entries(runtime.kitt_provision||{})){
+   const row=el('div','layer-allocation'),bar=el('progress','download-bar');
+   row.append(el('strong','',displayNodeName(id,node.name)));
+   bar.max=node.total_bytes;bar.value=node.verified?node.total_bytes:Math.min(node.sent_bytes,node.total_bytes);
+   bar.setAttribute('aria-label',displayNodeName(id)+' · provisionamento KITT');
+   row.append(el('small','muted',node.ready?'RPC autenticado pronto':node.verified?'GGUF verificado':node.transferring?fmt(node.sent_bytes)+' / '+fmt(node.total_bytes)+' enviados':'Aguardando provisionamento/verificação'),bar);box.append(row);
+  }
+  return;
+ }
  if(runtime.phase==='resolving_model_dependencies')box.append(el('p','muted','Provisionando dependência PLE verificada. O download pode ocupar cerca de 54 GB de disco; cancelamento e retomada disponíveis.'));
  const transfer=runtime.rpc_transfer||{},channels=Object.entries(transfer);
  const seconds=Math.max(1,Number(runtime.phase_elapsed_seconds)||1);
@@ -903,7 +922,10 @@ bindForm('importDirectoryForm','importDirectoryButton',async()=>{
 bindForm('downloadForm','startDownload',async()=>{await api('/api/download','POST',{url:$('downloadUrl').value,name:$('downloadName').value});notice('Download iniciado');await refresh()});
 function configureBackendUI(){
  const backend=$('runtimeBackend').value;
- const other=backend!=='llama.cpp';
+ const kitt=backend==='kitt-inference';
+ const other=backend!=='llama.cpp' && !kitt;
+ $('contextTokens').min=kitt&&!$('distributed').checked?'0':'256';
+ if(Number($('contextTokens').value)===0 && (!kitt||$('distributed').checked))$('contextTokens').value='2048';
  const cpu=backend==='llamafile'||backend==='koboldcpp'||backend==='ik_llama.cpp'||backend==='ollama';
  $('distributed').disabled=other;
  $('hostGpu').disabled=other;
@@ -918,6 +940,7 @@ function configureBackendUI(){
  }
 }
 $('runtimeBackend').addEventListener('change',configureBackendUI);
+$('distributed').addEventListener('change',configureBackendUI);
 bindForm('settingsForm','saveSettings',async()=>{await api('/api/settings','PUT',settingsFromForm($('modelSelect').value));notice('Configuração salva');settingsInitialized=false;await refresh()});
 bindAction('load',async()=>{await api('/api/load','POST',{});notice('Carregamento iniciado; acompanhe o estado no painel.');await refresh()});
 bindAction('unload',async()=>{await api('/api/unload','POST',{});notice('Modelo descarregado');await refresh()});
@@ -1043,7 +1066,7 @@ $('pairAutoRenew').addEventListener('change',()=>{
 setInterval(pairingTick,1000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)return pairingTick()});
 bindAction('previewPlan',async()=>{
- const plan=await api('/api/plan');const area=$('planOutput');area.hidden=false;area.replaceChildren(el('strong','',plan.model+' · '+plan.blocks+' camadas · '+(plan.objective||plan.strategy||'speed')+' ('+(plan.allocation_basis==='confirmed_native'?'confirmado':'estimado')+')')); if(plan.selection_reason)area.append(el('p','muted',plan.selection_reason)); if(plan.excluded_guests?.length)area.append(el('p','muted','Guests não selecionados: '+plan.excluded_guests.map(x=>x.slice(0,12)).join(', ')));
+ const plan=await api('/api/plan');const area=$('planOutput');area.hidden=false;if(plan.backend==='kitt-inference'){area.replaceChildren(el('strong','',plan.model+' · KITT RPC'),el('p','muted',plan.selection_reason));return}area.replaceChildren(el('strong','',plan.model+' · '+plan.blocks+' camadas · '+(plan.objective||plan.strategy||'speed')+' ('+(plan.allocation_basis==='confirmed_native'?'confirmado':'estimado')+')')); if(plan.selection_reason)area.append(el('p','muted',plan.selection_reason)); if(plan.excluded_guests?.length)area.append(el('p','muted','Guests não selecionados: '+plan.excluded_guests.map(x=>x.slice(0,12)).join(', ')));
  for(const suggestion of plan.suggestions||[])if(suggestion.kind==='speculative_ngram')area.append(el('p','muted',suggestion.reason+' RTT: '+suggestion.round_trip_ms.toFixed(1)+' ms.'));else if(suggestion.kind==='kv_q8_0')area.append(el('p','muted',suggestion.reason));
  for(const node of plan.nodes) {
   const rpcMode=node.rpc_mode==='gpu'?' · GPU prioritária':node.rpc_mode==='gpu+ram'?' · GPU + RAM':node.rpc_mode==='ram'?' · RAM/CPU':'';

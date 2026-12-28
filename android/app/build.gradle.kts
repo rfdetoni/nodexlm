@@ -11,6 +11,27 @@ val liteRTEnabled = providers.gradleProperty("nodexLiteRT").map { it == "true" }
 val rustRpcEnabled = providers.gradleProperty("nodexRustRpc").map { it == "true" }.orElse(true).get()
 val kleidiAiEnabled = providers.gradleProperty("nodexKleidiAi").map { it == "true" }.orElse(true).get()
 val rustRpcOutput = layout.buildDirectory.dir("generated/rustRpc/jniLibs")
+// KITT remains a separate native executable. ARMv7 APK installs continue
+// to use stock; only arm64 receives the KITT stage candidate.
+val kittEnabled = providers.gradleProperty("nodexKitt").map { it == "true" }.orElse(rustRpcEnabled).get()
+require(!kittEnabled || rustRpcEnabled) { "KITT Android requires the authenticated Rust relay" }
+val kittOutput = layout.buildDirectory.dir("generated/kitt/jniLibs")
+val kittAssets = layout.buildDirectory.dir("generated/kitt/assets")
+val kittPinFile = file("../../internal/kittruntime/runtime.go")
+val kittPin = if (kittEnabled) kittPinFile.readText() else ""
+val kittSourceCommit = if (kittEnabled) {
+    Regex("""SourceCommit\s*=\s*"([0-9a-f]{40})" """.trim()).find(kittPin)?.groupValues?.get(1)
+        ?: error("Missing KITT source pin in kittruntime")
+} else ""
+val kittVersion = if (kittEnabled) {
+    Regex("""Version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)" """.trim()).find(kittPin)?.groupValues?.get(1)
+        ?: error("Missing KITT version in kittruntime")
+} else ""
+val kittRpcMajor = if (kittEnabled) {
+    Regex("""RPCMajor\s*=\s*([0-9]+)""").find(kittPin)?.groupValues?.get(1)?.toInt()
+        ?: error("Missing KITT RPC major in kittruntime")
+} else 0
+
 val llamaRevision = groovy.json.JsonSlurper().parse(file("../../internal/llamaruntime/revision.json")) as Map<*, *>
 val signingCertSha256 = file("../signing-certificate.sha256").readText().trim().lowercase().also {
     require(Regex("^[0-9a-f]{64}$").matches(it)) { "Invalid android/signing-certificate.sha256" }
@@ -29,6 +50,10 @@ android {
     compileSdk = 35
     ndkVersion = "27.2.12479018"
     defaultConfig {
+        buildConfigField("boolean", "KITT_ANDROID_ENABLED", kittEnabled.toString())
+        buildConfigField("String", "KITT_SOURCE_COMMIT", "\"$kittSourceCommit\"")
+        buildConfigField("String", "KITT_VERSION", "\"$kittVersion\"")
+        buildConfigField("int", "KITT_RPC_MAJOR", kittRpcMajor.toString())
         buildConfigField("boolean", "TRELLIS_ANDROID_ENABLED", trellisEnabled.toString())
         buildConfigField("boolean", "RUST_RPC_ENABLED", rustRpcEnabled.toString())
         buildConfigField("boolean", "LITERT_ENABLED", liteRTEnabled.toString())
@@ -75,9 +100,14 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     packaging { jniLibs {
-        useLegacyPackaging = hostEnabled || trellisEnabled
+        useLegacyPackaging = hostEnabled || trellisEnabled || kittEnabled
+        if (kittEnabled) keepDebugSymbols += setOf("**/libnodexlm_kitt_worker.so")
         if (trellisEnabled) keepDebugSymbols += setOf("**/libnodexlm_trellis_worker.so", "**/libnodexlm_trellis_selftest.so")
     } }
+    if (kittEnabled) {
+        sourceSets.getByName("main").jniLibs.srcDir(kittOutput)
+        sourceSets.getByName("main").assets.srcDir(kittAssets)
+    }
     if (trellisEnabled) sourceSets.getByName("main").jniLibs.srcDir(trellisOutput)
     if (hostEnabled) sourceSets.getByName("main").jniLibs.srcDir(hostOutput)
     if (rustRpcEnabled) sourceSets.getByName("main").jniLibs.srcDir(rustRpcOutput)
@@ -170,5 +200,19 @@ if (trellisEnabled) {
     tasks.named("preBuild") { dependsOn(prepareTrellis) }
     tasks.configureEach {
         if (name.startsWith("merge") && (name.endsWith("NativeLibs") || name.endsWith("JniLibFolders"))) dependsOn(prepareTrellis)
+    }
+}
+
+if (kittEnabled) {
+    val prepareKitt by tasks.registering(Exec::class) {
+        inputs.files(kittPinFile, file("../../scripts/build-android-kitt-candidate.sh"), file("../../scripts/package-android-kitt-worker.sh"))
+        outputs.dirs(kittOutput, kittAssets)
+        commandLine("bash", file("../../scripts/package-android-kitt-worker.sh").absolutePath,
+            kittSourceCommit, layout.buildDirectory.dir("kittWorker").get().asFile.absolutePath,
+            kittOutput.get().asFile.absolutePath, kittAssets.get().asFile.absolutePath)
+    }
+    tasks.named("preBuild") { dependsOn(prepareKitt) }
+    tasks.configureEach {
+        if (name.startsWith("merge") && (name.endsWith("NativeLibs") || name.endsWith("JniLibFolders") || name.endsWith("Assets"))) dependsOn(prepareKitt)
     }
 }

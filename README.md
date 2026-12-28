@@ -67,7 +67,7 @@ Revise os scripts antes de executá-los; consulte [instalação, integridade, at
 | Conectar celulares e ajustar memória/bateria | [Android](docs/GUIA_ANDROID.md) |
 | Conhecer todas as telas e gerar capturas reais | [Guia visual](docs/GUIA_VISUAL.md) |
 | Baixar/importar GGUF, shards e quantizações | [Modelos](docs/GUIA_MODELOS.md) · [Model Hub](docs/MODEL_HUB.md) |
-| Configurar runtimes e otimizar desempenho | [Backends](docs/INFERENCE_BACKENDS.md) · [Otimização](docs/INFERENCE_OPTIMIZATION.md) · [MoE](docs/MOE.md) |
+| Configurar runtimes e otimizar desempenho | [Backends](docs/INFERENCE_BACKENDS.md) · [KITT Inference](docs/KITT_INFERENCE.md) · [Otimização](docs/INFERENCE_OPTIMIZATION.md) · [MoE](docs/MOE.md) |
 | Integrar aplicativos, agentes ou modelos de decisão | [OpenAI](docs/OPENAI_COMPATIBILITY.md) · [System One](docs/DECISION_MODELS.md) |
 | Consultar comandos, rede e segurança | [CLI e configuração](docs/CLI_REFERENCE.md) · [Pareamento](docs/PAIRING.md) · [Operação](docs/OPERATIONS.md) |
 | Resolver problemas e avaliar performance | [Diagnóstico](docs/GUIA_DIAGNOSTICO.md) |
@@ -83,7 +83,7 @@ Revise os scripts antes de executá-los; consulte [instalação, integridade, at
 | DNS-SD/mDNS | UDP 5353 | LAN, quando suportado |
 | RPC nativo | Unix privado ou TCP loopback | Não expor à rede |
 
-**RAM e VRAM não são simplesmente somadas.** GPUs integradas compartilham memória física. A rede pode tornar a inferência distribuída mais lenta do que o Host sozinho. A estratégia Capacidade prioriza memória; Velocidade prioriza reduzir nós/latência. Motores alternativos não distribuem tensores pelo RPC GGML.
+**RAM e VRAM não são simplesmente somadas.** GPUs integradas compartilham memória física. A rede pode tornar a inferência distribuída mais lenta do que o Host sozinho. A estratégia Capacidade prioriza memória; Velocidade prioriza reduzir nós/latência. O KITT Inference experimental usa RPC próprio por camadas, não o RPC GGML. Veja a [integração KITT](docs/KITT_INFERENCE.md); mantenha llama.cpp como alternativa até medir o seu cluster.
 
 A revisão nativa e ABI efetivas são mantidas em [revision.json](internal/llamaruntime/revision.json), não em números hardcoded neste README. Atualize Host e Guests juntos. Teste cada combinação antes de confiar nela.
 

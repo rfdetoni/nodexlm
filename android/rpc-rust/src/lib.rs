@@ -82,6 +82,7 @@ struct Config {
     port: u16,
     request: Vec<u8>,
     socket: String,
+    kitt_port: Option<u16>,
     server_name: ServerName<'static>,
     efficient_cores: bool,
     compression: bool,
@@ -91,13 +92,19 @@ struct Config {
 fn safe_header(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| (33..=126).contains(&b))
 }
+fn local_target(socket: &str) -> Option<Option<u16>> {
+    if let Some(port) = socket.strip_prefix("tcp:127.0.0.1:") {
+        return port.parse::<u16>().ok().filter(|port| *port != 0).map(Some);
+    }
+    if socket.starts_with('/') && socket.len() <= 100 { Some(None) } else { None }
+}
 fn config(host: String, port: u16, node: String, token: String, cert: Vec<u8>, socket: String, efficient_cores: bool, compression: bool)
     -> Result<Config, &'static str>
 {
+    let kitt_port = local_target(&socket).ok_or("Invalid local RPC target")?;
     if !safe_header(&host) || !safe_header(&node) || !safe_header(&token)
         || !(32..=128).contains(&node.len()) || !(32..=512).contains(&token.len())
         || cert.is_empty() || cert.len() > 65536 || port == 0
-        || !socket.starts_with('/') || socket.len() > 100
     {
         return Err("Invalid Rust RPC enrollment");
     }
@@ -120,7 +127,7 @@ fn config(host: String, port: u16, node: String, token: String, cert: Vec<u8>, s
     tls.resumption = rustls::client::Resumption::disabled();
     let caps = if compression { "directional-v1,deflate-v1" } else { "directional-v1" };
     let request = format!("CONNECT /v1/nodes/rpc/tunnel HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nX-Nodex-Node: {node}\r\nX-Nodex-RPC-Capabilities: {caps}\r\n\r\n").into_bytes();
-    Ok(Config { host, port, request, socket, server_name, efficient_cores, compression, tls: TlsConnector::from(Arc::new(tls)) })
+    Ok(Config { host, port, request, socket, kitt_port, server_name, efficient_cores, compression, tls: TlsConnector::from(Arc::new(tls)) })
 }
 
 struct Control {
@@ -303,10 +310,17 @@ async fn relay(cfg: &Config, c: Arc<Control>) -> Result<(), RelayError> {
         }).await.map_err(|_| timed_out())?,
         1 | 4 if marker == 1 || cfg.compression => {
             let _claim = Claim::new(c);
-            let local = timeout(Duration::from_secs(3), UnixStream::connect(&cfg.socket))
-                .await.map_err(|_| timed_out())??;
-            if marker == 4 { compression::bridge(remote, local).await?; }
-            else { bridge(remote, local).await?; }
+            if let Some(port) = cfg.kitt_port {
+                if marker != 1 { return Err(RelayError::Protocol); }
+                let local = timeout(Duration::from_secs(3), TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)))
+                    .await.map_err(|_| timed_out())??;
+                bridge(remote, local).await?;
+            } else {
+                let local = timeout(Duration::from_secs(3), UnixStream::connect(&cfg.socket))
+                    .await.map_err(|_| timed_out())??;
+                if marker == 4 { compression::bridge(remote, local).await?; }
+                else { bridge(remote, local).await?; }
+            }
             Ok(())
         }
         _ => Err(RelayError::Protocol),
@@ -357,7 +371,7 @@ async fn run(cfg: Arc<Config>, c: Arc<Control>) -> Result<(), &'static str> {
     let mut stop = c.stop.subscribe();
     loop {
         if *stop.borrow() { break; }
-        while started < desired_slots(c.claimed.load(Ordering::Acquire)) {
+        while started < if cfg.kitt_port.is_some() { 1 } else { desired_slots(c.claimed.load(Ordering::Acquire)) } {
             tasks.spawn(slot(cfg.clone(), c.clone(), started));
             started += 1;
         }
@@ -465,6 +479,15 @@ mod tests {
             assert_eq!(pool.len(), 2);
             assert!(pool.iter().all(|b| b.iter().all(|v| *v == 0)));
         });
+    }
+
+    #[test]
+    fn kitt_relay_target_is_loopback_only() {
+        assert_eq!(local_target("tcp:127.0.0.1:49152"), Some(Some(49152)));
+        assert_eq!(local_target("/private/rpc.sock"), Some(None));
+        for invalid in ["tcp:0.0.0.0:80", "tcp:192.168.0.1:80", "tcp:127.0.0.1:0", "tcp:127.0.0.1:65536", "tcp:localhost:5000", "relative.sock"] {
+            assert_eq!(local_target(invalid), None);
+        }
     }
 
     #[test]

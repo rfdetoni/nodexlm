@@ -67,6 +67,8 @@ class RpcGuestService : Service() {
     @Volatile private var nativeStarted = false
     @Volatile private var trellisWorker: TrellisAndroidWorker? = null
     @Volatile private var runtimeEngine = "llama.cpp"
+    @Volatile private var kittWorker: KittAndroidWorker? = null
+    @Volatile private var kittLastPolicy = 0L
     private fun activeClaims(): Long = if (rustStarted) NativeRustRpc.claimed() else 0L
     private val stopping = AtomicBoolean(false)
     private val draining = AtomicBoolean(false)
@@ -149,10 +151,15 @@ class RpcGuestService : Service() {
                 val sslContext = PinnedHostTls.context(cert)
                 // Authenticate and negotiate the Host's release before loading
                 // native backends, allocating RPC memory or opening tunnels.
+                var kittSelection: KittPlacement? = null
                 while (running.get()) {
-                    val directive = HostRuntimePolicy.preflight(this, endpoint, node, token, name, cert)
+                    val directive = HostRuntimePolicy.preflight(this, endpoint, node, token, name, cert, mode)
                     if (!directive.optBoolean("update_required", false)) {
                         runtimeEngine = directive.getString("verified_engine")
+                        if (runtimeEngine == "kitt-inference") {
+                            kittSelection = KittPlacement.parse(directive.getJSONObject("verified_kitt_policy"))
+                            kittLastPolicy = android.os.SystemClock.elapsedRealtime()
+                        }
                         break
                     }
                     HostManagedUpdate.tick(this, directive, true)
@@ -165,9 +172,32 @@ class RpcGuestService : Service() {
                 val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
                 val requestedThreads = energy.getInt("rpc_threads", 0)
                 val threads = if (requestedThreads == 0) {
-                    if (runtimeEngine == "trellis") (cores / 2).coerceIn(1, 8) else NativeRpc.recommendedThreads(cores)
+                    if (runtimeEngine in setOf("trellis", "kitt-inference")) (cores / 2).coerceIn(1, 8) else NativeRpc.recommendedThreads(cores)
                 } else requestedThreads.coerceIn(1, minOf(8, cores))
-                if (runtimeEngine == "trellis") {
+                if (runtimeEngine == "kitt-inference") {
+                    val worker = KittAndroidWorker(this, requireNotNull(kittSelection),
+                        intent.getBooleanExtra(EXTRA_WEIGHT_CACHE, false))
+                    kittWorker = worker
+                    if (worker.placement.backend == "vulkan") NativeRpc.initBackends(applicationInfo.nativeLibraryDir)
+                    sendHeartbeat(endpoint, node, token, name, mode, sslContext, cert)
+                    startHeartbeatLoop(endpoint, node, token, name, mode, sslContext, cert)
+                    val info = ActivityManager.MemoryInfo()
+                    (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(info)
+                    val reserve = GuestResourceBudget.reserveBytes(energy.getInt("rpc_memory_reserve_mib", 0),
+                        info.totalMem, info.threshold)
+                    var lastCheck = 0L
+                    var unsafePolicy = false
+                    worker.start(endpoint, node, token, cert, mode, threads, (reserve + (1L shl 20) - 1) / (1L shl 20),
+                        energy.getInt("rpc_max_contribution_mib", 0).coerceIn(0, 65536).toLong(), info.availMem / (1L shl 20)) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastCheck >= 1000) {
+                            unsafePolicy = checkThermalsAndBattery() != null || now - kittLastPolicy > 45_000
+                            lastCheck = now
+                        }
+                        !running.get() || unsafePolicy
+                    }
+                    rpcSocket = "tcp:127.0.0.1:${worker.port}"
+                } else if (runtimeEngine == "trellis") {
                     val worker = TrellisAndroidWorker(this, rpcSocket)
                     trellisWorker = worker
                     worker.start(threads)
@@ -190,39 +220,17 @@ class RpcGuestService : Service() {
                 awaitNativeRPC()
                 }
                 recordGuestEvent("ready")
-                Log.i(LOG, "Native GGML RPC socket ready; engine=$runtimeEngine, requested=$mode, selected=${if (trellisWorker != null) "cpu" else NativeRpc.selectedBackends()}, threads=$threads")
+                Log.i(LOG, "Native RPC ready; engine=$runtimeEngine, requested=$mode, selected=${kittWorker?.placement?.backend ?: if (trellisWorker != null) "cpu" else NativeRpc.selectedBackends()}, threads=$threads")
                 // Publish the actual initialized topology before opening tunnels.
                 sendHeartbeat(endpoint, node, token, name, mode, sslContext, cert)
                 if (!running.get()) return@thread
                 // Share measured Vulkan heap counters; on mobile GPUs memory can
                 // be shared with RAM and must never be counted twice by the Host.
-                thread(name = "nodexlm-rpc-heartbeat", isDaemon = true) {
-                    while (running.get()) {
-                        try {
-                            sendHeartbeat(endpoint, node, token, name, mode, sslContext, cert)
-                            val now = android.os.SystemClock.elapsedRealtime()
-                            val previouslyFailed = heartbeatFailed.getAndSet(false)
-                            if (previouslyFailed || now - lastHeartbeatLog.get() > 300_000L) {
-                                lastHeartbeatLog.set(now)
-                                RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.INFO, RuntimeEvent.HOST_HEARTBEAT_OK)
-                            }
-                        } catch (e: SecurityException) {
-                            Log.e(LOG, "Host runtime policy rejected", e)
-                            shutdown("stopped", "runtime_policy_rejected")
-                            break
-                        } catch (e: Exception) {
-                            if (heartbeatFailed.compareAndSet(false, true)) {
-                                RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.WARN, RuntimeEvent.HOST_HEARTBEAT_FAILED)
-                            }
-                            if (running.get()) Log.w(LOG, "Heartbeat failed: ${e.message}")
-                        }
-                        sleepWhileRunning(15_000)
-                    }
-                }
+                if (runtimeEngine != "kitt-inference") startHeartbeatLoop(endpoint, node, token, name, mode, sslContext, cert)
                 // The Trellis Host negotiates deflate-v1 automatically.
                 // Its explicit disable switch still selects the raw marker.
-                val useCompression = runtimeEngine == "trellis" ||
-                    intent.getBooleanExtra(EXTRA_COMPRESSION, false)
+                val useCompression = runtimeEngine != "kitt-inference" && (runtimeEngine == "trellis" ||
+                    intent.getBooleanExtra(EXTRA_COMPRESSION, false))
                 check(running.get()) { "Guest stopped" }
                 val error = NativeRustRpc.start(host, port, node, token, cert, rpcSocket,
                     intent.getBooleanExtra(EXTRA_EFFICIENT_CORES, false), useCompression)
@@ -231,7 +239,10 @@ class RpcGuestService : Service() {
                 // After startup the detached GGML thread may still exit.
                 // Do not keep publishing heartbeat or reconnecting to a dead worker.
                 while (running.get()) {
-                    check(trellisWorker?.isAlive() ?: NativeRpc.isRunning()) { "Native GGML RPC server exited unexpectedly" }
+                    check(kittWorker?.isAlive() ?: trellisWorker?.isAlive() ?: NativeRpc.isRunning()) {
+                        kittWorker?.failureMessage() ?: "Native RPC server exited unexpectedly"
+                    }
+                    if (kittWorker != null) check(android.os.SystemClock.elapsedRealtime() - kittLastPolicy <= 45_000) { "KITT policy renewal expired" }
                     if (rustStarted) check(NativeRustRpc.isRunning()) {
                         NativeRustRpc.failure().ifBlank { "Rust RPC transport stopped unexpectedly" }
                     }
@@ -287,7 +298,10 @@ class RpcGuestService : Service() {
             } catch (e: Throwable) {
                 Log.e(LOG, "RPC Guest cannot start", e)
                 val reason = e.message ?: "Falha ao iniciar Guest RPC"
-                val stopReason = if (reason == getString(R.string.energy_thermal)) "thermal_severe" else "runtime"
+                val stopReason = when {
+                    reason == getString(R.string.energy_thermal) -> "thermal_severe"
+                    else -> "runtime"
+                }
                 shutdown("failed", stopReason)
                 getSystemService(NotificationManager::class.java).notify(44,
                     Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_notify_error)
@@ -404,6 +418,33 @@ class RpcGuestService : Service() {
         catch (_: InterruptedException) { Thread.currentThread().interrupt() }
     }
 
+    private fun startHeartbeatLoop(endpoint: String, node: String, token: String,
+                                   name: String, mode: String, sslContext: SSLContext, cert: ByteArray) {
+        thread(name = "nodexlm-rpc-heartbeat", isDaemon = true) {
+            while (running.get()) {
+                try {
+                    sendHeartbeat(endpoint, node, token, name, mode, sslContext, cert)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val previouslyFailed = heartbeatFailed.getAndSet(false)
+                    if (previouslyFailed || now - lastHeartbeatLog.get() > 300_000L) {
+                        lastHeartbeatLog.set(now)
+                        RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.INFO, RuntimeEvent.HOST_HEARTBEAT_OK)
+                    }
+                } catch (e: SecurityException) {
+                    Log.e(LOG, "Host runtime policy rejected", e)
+                    shutdown("stopped", "runtime_policy_rejected")
+                    break
+                } catch (e: Exception) {
+                    if (heartbeatFailed.compareAndSet(false, true)) {
+                        RuntimeLogs.append(this, RuntimeRole.HOST, RuntimeLevel.WARN, RuntimeEvent.HOST_HEARTBEAT_FAILED)
+                    }
+                    if (running.get()) Log.w(LOG, "Heartbeat failed: ${e.message}")
+                }
+                sleepWhileRunning(15_000)
+            }
+        }
+    }
+
     private fun awaitNativeRPC() {
         repeat(60) {
             if (!running.get()) error("Guest stopped")
@@ -438,8 +479,13 @@ class RpcGuestService : Service() {
         // Advertise the native device order, not requested mode: Auto can
         // fall back from Vulkan to CPU after backend initialization.
         val trellis = runtimeEngine == "trellis"
-        val selected = if (trellis) "cpu" else NativeRpc.selectedBackends()
-        val rpcDevices = when (selected) {
+        val kitt = kittWorker
+        val selected = when {
+            kitt != null -> if (kitt.placement.backend == "vulkan") "vulkan" else "cpu"
+            trellis -> "cpu"
+            else -> NativeRpc.selectedBackends()
+        }
+        val rpcDevices = if (kitt != null && !kitt.ready) JSONArray() else when (selected) {
             "cpu-vulkan" -> JSONArray().put("gpu").put("cpu")
             "vulkan" -> JSONArray().put("gpu")
             "cpu" -> JSONArray().put("cpu")
@@ -488,16 +534,21 @@ class RpcGuestService : Service() {
                 JSONArray()
             })
             .put("runtime", JSONObject()
-                .put("engine", "ggml-rpc-" + selected)
+                .put("engine", if (kitt != null) "kitt-inference" else "ggml-rpc-" + selected)
                 .put("rpc_devices", rpcDevices)
-                .put("version", if (trellis) TrellisAndroidWorker.RELEASE else NativeRpc.VERSION)
-                .put("rpc_source_commit", if (trellis) TrellisAndroidWorker.SOURCE else BuildConfig.LLAMA_SOURCE_COMMIT)
-                .put("rpc_protocol_major", if (trellis) 10 else BuildConfig.LLAMA_RPC_MAJOR)
-                .put("rpc_protocol_minor", if (trellis) 0 else BuildConfig.LLAMA_RPC_MINOR)
-                .put("rpc_protocol_patch", if (trellis) 3 else BuildConfig.LLAMA_RPC_PATCH)
+                .put("version", if (kitt != null) KittAndroidWorker.RELEASE else if (trellis) TrellisAndroidWorker.RELEASE else NativeRpc.VERSION)
+                .put("rpc_source_commit", if (kitt != null) KittAndroidWorker.SOURCE else if (trellis) TrellisAndroidWorker.SOURCE else BuildConfig.LLAMA_SOURCE_COMMIT)
+                .put("rpc_protocol_major", if (kitt != null) KittAndroidWorker.RPC_MAJOR else if (trellis) 10 else BuildConfig.LLAMA_RPC_MAJOR)
+                .put("rpc_protocol_minor", if (kitt != null || trellis) 0 else BuildConfig.LLAMA_RPC_MINOR)
+                .put("rpc_protocol_patch", if (kitt != null) 0 else if (trellis) 3 else BuildConfig.LLAMA_RPC_PATCH)
                 .put("trellis_android_candidate", TrellisAndroidWorker.available(this))
-                .put("installed", true)
-                .put("benchmark", true)
+                .put("kitt_rpc_android_candidate", KittAndroidWorker.available(this))
+                .put("kitt_rpc_cpu_candidate", KittAndroidWorker.cpuCandidate(this, mode))
+                .put("kitt_rpc_vulkan_candidate", KittAndroidWorker.vulkanCandidate(this, mode))
+                .put("kitt_backend", if (kitt?.ready == true) kitt.placement.backend else "")
+                .put("kitt_model_sha256", if (kitt?.ready == true) kitt.placement.digest else "")
+                .put("installed", kitt == null || kitt.ready)
+                .put("benchmark", kitt == null)
                 .put("reconnect_failures", if (rustStarted) NativeRustRpc.failures() else 0L)
                 .put("rpc_ready", false))
         if (percent in 0..100) device.put("battery_percent", percent)
@@ -543,14 +594,17 @@ class RpcGuestService : Service() {
             }
             val response = connection.inputStream.use { HostRuntimePolicy.readBounded(it) }
             val directive = JSONObject(response)
-            val engine = HostRuntimePolicy.verifyResponse(this, node, directive)
+            val engine = HostRuntimePolicy.verifyResponse(this, node, directive, mode)
             if (directive.optBoolean("update_required", false)) {
                 HostManagedUpdate.tick(this, directive, activeClaims() == 0L)
-            } else if (engine != runtimeEngine && running.get()) {
+            } else if ((engine != runtimeEngine || (engine == "kitt-inference" &&
+                kittWorker?.placement?.same(KittPlacement.parse(directive.getJSONObject("verified_kitt_policy"))) != true)) && running.get()) {
                 // The signed Host transition removes old tunnels before
                 // admitting the new ABI. Do not share native symbols or
                 // reuse tensors across the two revisions.
                 shutdown("stopped", "runtime_switch", restart = true)
+            } else if (engine == "kitt-inference") {
+                kittLastPolicy = android.os.SystemClock.elapsedRealtime()
             }
         } finally { connection.disconnect() }
     }
@@ -596,6 +650,7 @@ class RpcGuestService : Service() {
         // Join after closing transport sockets. The isolated process remains
         // a bounded fallback for a stalled native graph or Vulkan driver.
         thread(name = "nodexlm-rpc-exit", isDaemon = true) {
+            runCatching { kittWorker?.close() }
             trellisWorker?.close()
             if (nativeStarted) {
                 val joined = runCatching { NativeRpc.stopAndJoin(1500) }.getOrDefault(false)

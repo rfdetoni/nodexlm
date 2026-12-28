@@ -67,6 +67,9 @@ func (m *Manager) Plan() (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if local.EffectiveBackend(settings.Backend) == local.BackendKitt && settings.Distributed {
+		return map[string]any{"backend": local.BackendKitt, "selection_reason": "KITT planeja as camadas no carregamento nativo após provisionar Guests; estimativas GGML não se aplicam.", "nodes": []placement{}, "strategy": "native", "model": settings.Model, "blocks": meta.BlockCount}, nil
+	}
 	if meta.Trellis {
 		distributed := settings.Distributed
 		settings = trellisHostSettings(settings)

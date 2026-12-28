@@ -226,6 +226,9 @@ func (s *Server) PlanHandoff(req HandoffPlanRequest) (HandoffState, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.kitt != nil {
+		return HandoffState{}, errors.New("unload KITT RPC before Host handoff; remote state transfer is not qualified")
+	}
 	if s.fenced {
 		return HandoffState{}, errors.New("coordinator is already fenced at a newer epoch")
 	}

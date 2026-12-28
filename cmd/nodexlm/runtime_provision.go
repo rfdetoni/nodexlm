@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/rfdetoni/nodexlm/internal/config"
+	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/local"
 )
@@ -38,6 +39,8 @@ func runtimesCommand(args []string) error {
 	var binary string
 	var err error
 	switch *id {
+	case kittruntime.Engine:
+		binary, err = kittruntime.Ensure(c, *home)
 	case "llama.cpp":
 		binary, _, err = llamaruntime.EnsureDistributed(c, *home, "auto")
 	case "trellis":

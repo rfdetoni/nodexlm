@@ -1,0 +1,410 @@
+// Copyright (C) 2026 Rodrigo Felipe de Toni Grave
+// SPDX-License-Identifier: AGPL-3.0-only
+package coordinator
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/rfdetoni/nodexlm/internal/kittruntime"
+	"github.com/rfdetoni/nodexlm/internal/local"
+	"github.com/rfdetoni/nodexlm/internal/protocol"
+	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
+)
+
+// kittPlacement is scoped to one explicit distributed model load. The selected
+// file descriptor is held until unload; credentials never enter persisted state.
+type kittPlacement struct {
+	file     *os.File
+	digest   string
+	size     int64
+	key      string
+	kv       string
+	nodes    map[string]string
+	transfer map[string]*kittTransfer
+}
+
+// Match policy to platform and measured resources, never infer mobile GPU
+// support from the presence of a stock JNI library.
+func kittCandidateBackend(d protocol.Device, cpuAllowed bool) string {
+	desktop := (d.Platform == "linux" || d.Platform == "windows") && d.Architecture == "amd64" && d.Runtime.KittRPCDesktopCandidate
+	android := d.Platform == "android" && (d.Architecture == "arm64-v8a" || d.Architecture == "aarch64") && d.Runtime.KittRPCAndroidCandidate
+	if !desktop && !android {
+		return ""
+	}
+	gpu := kittruntime.SelectComputeBackend(d.GPUs)
+	if android {
+		if d.Runtime.KittRPCVulkanCandidate && d.AvailableRAMBytes > max(uint64(512<<20), d.MemoryReserveBytes)+(512<<20) {
+			return "vulkan"
+		}
+	} else {
+		switch d.Runtime.KittBackend {
+		case "cpu":
+			gpu = "cpu"
+		case "vulkan":
+			if gpu != "cpu" {
+				gpu = "vulkan"
+			}
+		case "hip":
+			if gpu != "cpu" {
+				gpu = "hip"
+			}
+		case "cuda":
+			if gpu != "cuda" {
+				gpu = "cpu"
+			}
+		}
+		if gpu != "cpu" {
+			return gpu
+		}
+	}
+	if cpuAllowed && d.Runtime.KittRPCCPUCandidate && d.AvailableRAMBytes > max(uint64(512<<20), d.MemoryReserveBytes)+(512<<20) {
+		return "cpu"
+	}
+	return ""
+}
+
+func (s *Server) kittEligibleLocked(n *nodeState) bool {
+	return n != nil && n.device.BuildCommit == s.buildCommit &&
+		n.device.Status == "online" && !n.device.Busy && n.active == "" &&
+		time.Since(n.device.LastSeen) < heartbeatGrace && n.admission.Reason(n.device) == ""
+}
+
+func (s *Server) kittSelectedLocked(id string) bool {
+	n := s.nodes[id]
+	return s.kitt != nil && s.kitt.nodes[id] != "" && !s.fenced && !s.draining && n != nil && n.device.BuildCommit == s.buildCommit && n.device.Status == "online" && time.Since(n.device.LastSeen) < heartbeatGrace && n.admission.Reason(n.device) == ""
+}
+
+func (s *Server) kittRuntimeMatchesLocked(id string, c protocol.RuntimeCapability) bool {
+	if s.kitt == nil {
+		return false
+	}
+	backend := s.kitt.nodes[id]
+	kind := "gpu"
+	if backend == "cpu" {
+		kind = "cpu"
+	}
+	if backend == "" {
+		return false
+	}
+	return s.kitt != nil && c.Engine == kittruntime.Engine && c.Version == kittruntime.Version &&
+		c.RPCSourceCommit == kittruntime.SourceCommit && c.MatchesRPCWire([3]byte{kittruntime.RPCMajor, 0, 0}) &&
+		c.KittModelSHA256 == s.kitt.digest && c.KittBackend == backend && slices.Equal(c.RPCDevices, []string{kind})
+}
+
+// SetKittRPC starts a signed provisioning policy only for a verified local
+// checkpoint and a fixed snapshot of suitable paired Guests. No public paths,
+// executable commands or arbitrary downloads are accepted from Guests.
+func (s *Server) SetKittRPC(ctx context.Context, path, kv string) (string, int, error) {
+	return s.SetKittRPCExcept(ctx, path, kv, "capacity", nil)
+}
+
+func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string, excluded map[string]struct{}) (string, int, error) {
+	if !protocol.ValidBuildCommit(kittruntime.SourceCommit) {
+		return "", 0, errors.New("KITT runtime revision not pinned")
+	}
+	if !filepath.IsAbs(path) || (kv != "f16" && kv != "q8" && kv != "q4") {
+		return "", 0, errors.New("invalid KITT model or KV configuration")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	kept := false
+	defer func() {
+		if !kept {
+			_ = f.Close()
+		}
+	}()
+	st, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	if !st.Mode().IsRegular() || st.Size() < 8 || st.Size() > 150<<30 {
+		return "", 0, errors.New("invalid KITT GGUF size or type")
+	}
+	magic := make([]byte, 4)
+	if _, err = io.ReadFull(f, magic); err != nil || string(magic) != "GGUF" {
+		return "", 0, errors.New("KITT distributed mode requires a single GGUF file")
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	hash := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		if err = ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		n, e := f.Read(buf)
+		if n > 0 {
+			_, _ = hash.Write(buf[:n])
+		}
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return "", 0, e
+		}
+	}
+	after, err := f.Stat()
+	if err != nil || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
+		return "", 0, errors.New("KITT checkpoint changed during verification")
+	}
+	var secret [32]byte
+	if _, err = rand.Read(secret[:]); err != nil {
+		return "", 0, err
+	}
+	p := &kittPlacement{file: f, digest: hex.EncodeToString(hash.Sum(nil)), size: st.Size(), key: hex.EncodeToString(secret[:]), kv: kv, nodes: map[string]string{}, transfer: map[string]*kittTransfer{}}
+	meta, inspectErr := local.InspectGGUF(path)
+	cpuAllowed := inspectErr == nil && (meta.Architecture == "qwen2" || meta.Architecture == "qwen3") && kv == "f16"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err = ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	if s.buildCommit == "" || s.draining || s.fenced || s.kitt != nil || s.trellisRPC {
+		return "", 0, errors.New("coordinator unavailable for KITT placement")
+	}
+	for id, n := range s.nodes {
+		if _, skip := excluded[id]; !skip && s.kittEligibleLocked(n) {
+			if backend := kittCandidateBackend(n.device, cpuAllowed); backend != "" {
+				p.nodes[id] = backend
+				p.transfer[id] = &kittTransfer{}
+			}
+		}
+	}
+	// A CPU Guest has no measured KITT stage throughput yet. Speed mode
+	// prioritizes an available accelerator; capacity mode uses all candidates.
+	// If CPU is the only compatible Guest, explicit distribution can still use it.
+	if strategy != "capacity" {
+		haveGPU := false
+		for _, b := range p.nodes {
+			if b != "cpu" {
+				haveGPU = true
+				break
+			}
+		}
+		if haveGPU {
+			for id, b := range p.nodes {
+				if b == "cpu" {
+					delete(p.nodes, id)
+					delete(p.transfer, id)
+				}
+			}
+		}
+	}
+	if inspectErr == nil && meta.BlockCount > 1 && len(p.nodes) > int(meta.BlockCount)-1 {
+		ids := make([]string, 0, len(p.nodes))
+		for id := range p.nodes {
+			ids = append(ids, id)
+		}
+		capacity := func(id string) uint64 {
+			d := s.nodes[id].device
+			if p.nodes[id] == "cpu" || d.Platform == "android" {
+				available := d.AvailableRAMBytes - min(d.AvailableRAMBytes, max(uint64(512<<20), d.MemoryReserveBytes))
+				if d.MaxContributionBytes > 0 {
+					available = min(available, d.MaxContributionBytes)
+				}
+				return available
+			}
+			var available uint64
+			for _, g := range d.GPUs {
+				available = max(available, g.FreeVRAMBytes)
+			}
+			return available
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			a, b := capacity(ids[i]), capacity(ids[j])
+			if a != b {
+				return a > b
+			}
+			return ids[i] < ids[j]
+		})
+		for _, id := range ids[int(meta.BlockCount)-1:] {
+			delete(p.nodes, id)
+			delete(p.transfer, id)
+		}
+	}
+	if len(p.nodes) == 0 {
+		return "", 0, errors.New("no compatible KITT Guests online")
+	}
+	for id := range p.nodes {
+		s.rpcHub.Remove(id)
+		s.kittHub.Remove(id)
+	}
+	s.kitt = p
+	kept = true
+	return p.key, len(p.nodes), nil
+}
+
+func (s *Server) resetKittLocked() {
+	if s.kitt == nil {
+		return
+	}
+	p := s.kitt
+	s.kitt = nil
+	for id := range p.nodes {
+		s.kittHub.Remove(id)
+	}
+	_ = p.file.Close()
+}
+
+func (s *Server) ResetKittRPC() { s.mu.Lock(); defer s.mu.Unlock(); s.resetKittLocked() }
+
+func (s *Server) KittRPCIdleNodes() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nodes := s.kittHub.IdleNodes()
+	for id := range nodes {
+		if !s.kittSelectedLocked(id) || !s.kittRuntimeMatchesLocked(id, s.nodes[id].device.Runtime) {
+			delete(nodes, id)
+		}
+	}
+	return nodes
+}
+
+// Progress records bytes successfully written to the HTTP stream, not a
+// guessed layer count or an assertion that the Guest verified the hash.
+type kittTransfer struct {
+	sent   int64
+	active bool
+}
+type KittProvisionStatus struct {
+	Name         string `json:"name"`
+	Backend      string `json:"backend"`
+	SentBytes    int64  `json:"sent_bytes"`
+	TotalBytes   int64  `json:"total_bytes"`
+	Transferring bool   `json:"transferring"`
+	Verified     bool   `json:"verified"`
+	Ready        bool   `json:"ready"`
+}
+
+func (s *Server) KittProvisionSnapshot() map[string]KittProvisionStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]KittProvisionStatus{}
+	if s.kitt == nil {
+		return out
+	}
+	ready := s.kittHub.ReadyNodes()
+	for id := range s.kitt.nodes {
+		n := s.nodes[id]
+		if n == nil {
+			continue
+		}
+		t := s.kitt.transfer[id]
+		if t == nil {
+			continue
+		}
+		verified := s.kittSelectedLocked(id) && s.kittRuntimeMatchesLocked(id, n.device.Runtime)
+		out[id] = KittProvisionStatus{Name: n.device.Name, Backend: s.kitt.nodes[id], SentBytes: t.sent, TotalBytes: s.kitt.size, Transferring: t.active, Verified: verified, Ready: verified && ready[id] != ""}
+	}
+	return out
+}
+
+type kittProgressWriter struct {
+	w io.Writer
+	s *Server
+	p *kittPlacement
+	t *kittTransfer
+}
+
+func (w *kittProgressWriter) Write(b []byte) (int, error) {
+	n, err := w.w.Write(b)
+	w.s.mu.Lock()
+	if w.s.kitt == w.p {
+		w.t.sent += int64(n)
+	}
+	w.s.mu.Unlock()
+	return n, err
+}
+
+// A transfer is rejected if the active load, pairing or admission is revoked.
+// Each reader has an independent position; the chosen file is never exposed by path.
+type kittModelReader struct {
+	s         *Server
+	id        string
+	placement *kittPlacement
+	r         *io.SectionReader
+	ctx       context.Context
+}
+
+func (r *kittModelReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	r.s.mu.Lock()
+	allowed := r.s.kitt == r.placement && r.s.kittSelectedLocked(r.id)
+	r.s.mu.Unlock()
+	if !allowed {
+		return 0, errors.New("KITT placement revoked")
+	}
+	return r.r.Read(p)
+}
+
+func (s *Server) nodeKittModel(w http.ResponseWriter, r *http.Request) {
+	_, id := s.identify(r)
+	if id == "" {
+		fail(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	select {
+	case s.modelCacheSlots <- struct{}{}:
+		defer func() { <-s.modelCacheSlots }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, "model transfer busy")
+		return
+	}
+	s.mu.Lock()
+	p := s.kitt
+	n := s.nodes[id]
+	if n == nil || !auth(r, n.credential) || !s.kittSelectedLocked(id) || p.digest != r.PathValue("sha256") {
+		s.mu.Unlock()
+		fail(w, http.StatusNotFound, "KITT checkpoint not assigned")
+		return
+	}
+	// Model transfers are intentionally whole-file until scoped loader support
+	// can verify every assigned tensor. Do not claim a partial model is usable.
+	t := p.transfer[id]
+	if t == nil || t.active {
+		s.mu.Unlock()
+		fail(w, http.StatusConflict, "checkpoint transfer already active")
+		return
+	}
+	t.active, t.sent = true, 0
+	defer func() { s.mu.Lock(); t.active = false; s.mu.Unlock() }()
+	reader := &kittModelReader{s: s, id: id, placement: p, r: io.NewSectionReader(p.file, 0, p.size), ctx: r.Context()}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("ETag", "\""+p.digest+"\"")
+	w.Header().Set("Content-Length", strconv.FormatInt(p.size, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.CopyBuffer(&kittProgressWriter{w: w, s: s, p: p, t: t}, reader, make([]byte, 1<<20))
+}
+
+// One node may change engines, so remove both independent relay namespaces on
+// revocation or identity changes. Only stock is eligible for GGML probes.
+func (s *Server) removeRPCNode(id string) { s.rpcHub.Remove(id); s.kittHub.Remove(id) }
+
+func (s *Server) combinedRPCStats() map[string]rpcmesh.TunnelStats {
+	out := s.rpcHub.Stats()
+	for id, v := range s.kittHub.Stats() {
+		out[id] = v
+	}
+	return out
+}

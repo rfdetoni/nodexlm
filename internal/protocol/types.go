@@ -61,6 +61,12 @@ type RuntimeCapability struct {
 	RPCProtocolPatch        int      `json:"rpc_protocol_patch,omitempty"`
 	RPCSourceCommit         string   `json:"rpc_source_commit,omitempty"`
 	RPCDirectTensorCopy     bool     `json:"rpc_direct_tensor_copy,omitempty"`
+	KittRPCDesktopCandidate bool     `json:"kitt_rpc_desktop_candidate,omitempty"`
+	KittRPCAndroidCandidate bool     `json:"kitt_rpc_android_candidate,omitempty"`
+	KittRPCCPUCandidate     bool     `json:"kitt_rpc_cpu_candidate,omitempty"`
+	KittRPCVulkanCandidate  bool     `json:"kitt_rpc_vulkan_candidate,omitempty"`
+	KittBackend             string   `json:"kitt_backend,omitempty"`
+	KittModelSHA256         string   `json:"kitt_model_sha256,omitempty"`
 	TrellisAndroidCandidate bool     `json:"trellis_android_candidate,omitempty"`
 }
 

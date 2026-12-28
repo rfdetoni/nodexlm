@@ -37,7 +37,7 @@ func (s *Server) WriteMetrics(w http.ResponseWriter) {
 	for _, state := range []string{"queued", "running", "completed", "failed", "cancelled"} {
 		fmt.Fprintf(w, "nodexlm_jobs{status=%q} %d\n", state, counts[state])
 	}
-	for id, stats := range s.rpcHub.Stats() {
+	for id, stats := range s.combinedRPCStats() {
 		fmt.Fprintf(w, "nodexlm_rpc_tunnels{node_id=%q} %d\nnodexlm_rpc_tunnels_accepted_total{node_id=%q} %d\nnodexlm_rpc_capacity_rejected_total{node_id=%q} %d\nnodexlm_rpc_wait_timeouts_total{node_id=%q} %d\n", id, stats.Connected, id, stats.Accepted, id, stats.CapacityRejected, id, stats.WaitTimeouts)
 	}
 	for _, node := range s.Observations() {

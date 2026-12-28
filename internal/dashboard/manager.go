@@ -88,7 +88,7 @@ func managedFromSettings(s Settings, binary, modelPath, alias, draftPath string)
 		projector = filepath.Join(filepath.Dir(modelPath), s.VisionProjector)
 	}
 	return &local.Managed{
-		Backend: s.Backend, Binary: binary, ModelPath: modelPath, Alias: alias,
+		Backend: s.Backend, Binary: binary, KittComputeBackend: s.HostGPU, ModelPath: modelPath, Alias: alias,
 		Threads: s.Threads, ThreadsBatch: s.ThreadsBatch, ParallelSlots: s.ParallelSlots, ContextTokens: s.ContextTokens, GPULayers: s.GPULayers,
 		PromptCacheMiB: s.PromptCacheMiB, LoadMode: s.LoadMode, LazyMode: s.LazyMode, NUMA: s.NUMA,
 		MoECPU: s.MoECPU, MoECPULayers: s.MoECPULayers, MoECacheMiB: s.MoECacheMiB,
@@ -103,6 +103,9 @@ func managedFromSettings(s Settings, binary, modelPath, alias, draftPath string)
 }
 
 func (m *Manager) resolveServer(ctx context.Context, s Settings, meta local.GGUFInfo, rpc bool) (string, error) {
+	if meta.Trellis && local.EffectiveBackend(s.Backend) == local.BackendKitt {
+		return "", errors.New("Trellis checkpoint is not qualified for KITT")
+	}
 	if meta.Trellis {
 		return llamaruntime.EnsureTrellis(ctx, m.dir, s.HostGPU)
 	}
@@ -186,6 +189,9 @@ type Manager struct {
 	rpcEndpoints          func() []RPCGuest
 	trellisRPCProvider    func() []RPCGuest
 	trellisRPCMode        func(bool) int
+	kittRPCMode           func(context.Context, string, string, string) (string, int, error)
+	kittRPCReset          func()
+	kittRPCProvider       func() []RPCGuest
 }
 
 func NewManager(dir, modelDir, binary string) (*Manager, error) {
@@ -259,6 +265,9 @@ func (m *Manager) hostRuntime() protocol.RuntimeCapability {
 	}
 	engine := local.EffectiveBackend(m.engine.Backend)
 	runtime := protocol.RuntimeCapability{Engine: engine, Installed: true}
+	if engine == local.BackendKitt {
+		runtime.Version = local.KittVersion
+	}
 	if engine == local.BackendLlama && (m.binary == "" || m.binary == "llama-server") {
 		runtime.Version = llamaruntime.Version
 	}
@@ -277,6 +286,10 @@ func (m *Manager) State() map[string]any {
 		phase = "idle"
 	}
 	state := map[string]any{"backend": local.EffectiveBackend(m.settings.Backend), "model": m.current, "loaded": m.engine != nil, "loading": m.loading, "phase": phase, "error": m.loadError, "in_flight": len(m.generations)}
+	if m.engine != nil && m.engine.Backend == local.BackendKitt {
+		state["kitt_runtime"] = m.engine.KittReadyStatus
+		state["kitt_rpc_guests"] = append([]string(nil), m.loadRPCNodes...)
+	}
 	if m.engine != nil && m.engine.TrellisRuntime {
 		state["backend"] = "trellis"
 		if len(m.engine.RPCServers) > 0 {
@@ -345,8 +358,11 @@ func (m *Manager) validate(s Settings) error {
 	if backend != local.BackendLlama && !local.ManagedWholeModelBackend(backend) {
 		return errors.New("unsupported managed backend")
 	}
-	if local.ManagedWholeModelBackend(backend) && (s.Distributed || s.RPCNativeScheduler) {
+	if local.ManagedWholeModelBackend(backend) && backend != local.BackendKitt && (s.Distributed || s.RPCNativeScheduler) {
 		return errors.New("whole-model backend cannot distribute GGUF over NodexLM RPC Guests; select llama.cpp for tensor RPC")
+	}
+	if backend == local.BackendKitt && (s.RPCNativeScheduler || s.Distributed && (s.HostGPU != "cuda" && s.HostGPU != "vulkan" && s.HostGPU != "auto" && s.HostGPU != "" || s.GPULayers == "0" || explicitPrimary(s.PrimaryNode))) {
+		return errors.New("KITT RPC requires automatic stage placement, CUDA/Vulkan (auto or explicit) and no GGML scheduler")
 	}
 	if local.IsOptionalCPUBackend(backend) {
 		if !llamaruntime.OptionalRuntimeAvailable(backend) {
@@ -356,7 +372,8 @@ func (m *Manager) validate(s Settings) error {
 			return errors.New("managed optional CPU backend requires host_gpu=cpu and gpu_layers=0")
 		}
 	}
-	if s.Threads < 1 || s.Threads > 256 || s.ContextTokens < 256 || s.ContextTokens > 262144 || s.MoECPULayers < 0 || s.MoECPULayers > 1024 || s.MoECacheMiB < 0 || s.MoECacheMiB > 65536 || s.MoECPU && s.MoECPULayers > 0 || (s.PlacementStrategy != "" && s.PlacementStrategy != "capacity" && s.PlacementStrategy != "speed") {
+	autoContext := backend == local.BackendKitt && !s.Distributed && s.ContextTokens == 0
+	if s.Threads < 1 || s.Threads > 256 || (s.ContextTokens < 256 && !autoContext) || s.ContextTokens > 262144 || s.MoECPULayers < 0 || s.MoECPULayers > 1024 || s.MoECacheMiB < 0 || s.MoECacheMiB > 65536 || s.MoECPU && s.MoECPULayers > 0 || (s.PlacementStrategy != "" && s.PlacementStrategy != "capacity" && s.PlacementStrategy != "speed") {
 		return errors.New("invalid runtime limits or conflicting MoE settings")
 	}
 	if !(s.MoECacheCPUShare >= 0 && s.MoECacheCPUShare <= 1) ||
@@ -574,6 +591,7 @@ func (m *Manager) runLoad(ctx context.Context) error {
 		err = m.loadWithReplanning(ctx)
 	}
 	if err != nil {
+		m.resetKittRPC()
 		m.resetTrellisRPC()
 	}
 	m.mu.Lock()
@@ -642,6 +660,13 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	if err != nil {
 		return err
 	}
+	if local.EffectiveBackend(s.Backend) == local.BackendKitt && meta.Trellis {
+		return errors.New("Trellis checkpoint not qualified for KITT")
+	}
+	if local.EffectiveBackend(s.Backend) == local.BackendKitt && s.Distributed {
+		return m.loadKittDistributed(ctx, s, path, meta)
+	}
+	m.resetKittRPC()
 	requestedHostGPU, requestedGPULayers := s.HostGPU, s.GPULayers
 	expectedTrellisGuests := 0
 	if meta.Trellis {
@@ -791,7 +816,7 @@ func (m *Manager) load(ctx context.Context, excluded map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	if s.HostGPU == "cuda" && s.GPULayers != "0" && trellisHostDevice == "" && discoverHostGPU(ctx, resolved, "cuda") == "" {
+	if local.EffectiveBackend(s.Backend) != local.BackendKitt && s.HostGPU == "cuda" && s.GPULayers != "0" && trellisHostDevice == "" && discoverHostGPU(ctx, resolved, "cuda") == "" {
 		return errors.New("explicit CUDA requires exactly one initialized native CUDA device; use CUDA_VISIBLE_DEVICES to select it")
 	}
 	if usingRPC && !llamaruntime.SupportsRPC(ctx, resolved) {
@@ -923,6 +948,7 @@ func (m *Manager) Unload() {
 	m.mu.Unlock()
 	if engine != nil {
 		engine.Close()
+		m.resetKittRPC()
 		m.resetTrellisRPC()
 	}
 	m.mu.Lock()

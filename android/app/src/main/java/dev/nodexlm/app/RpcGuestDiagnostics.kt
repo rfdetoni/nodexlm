@@ -57,6 +57,7 @@ internal object RpcGuestDiagnostics {
             .put("sdk", Build.VERSION.SDK_INT)
             .put("architecture", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
             .put("runtime_revision", BuildConfig.LLAMA_VERSION)
+            .put("kitt_rpc_android_candidate", KittAndroidWorker.available(context))
             .put("available_ram_bytes", memory.availMem)
             .put("physical_ram_bytes", memory.totalMem)
             .put("cpu_count", Runtime.getRuntime().availableProcessors())

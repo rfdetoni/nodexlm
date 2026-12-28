@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
@@ -31,7 +32,13 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		IssuedAt:        now.Unix(),
 		ExpiresAt:       now.Add(2 * time.Minute).Unix(),
 	}
-	if n := s.nodes[id]; s.trellisRPC && n != nil && trellisEligible(n.device) {
+	if s.kittSelectedLocked(id) {
+		p.Engine, p.SourceCommit, p.Release = kittruntime.Engine, kittruntime.SourceCommit, kittruntime.Version
+		p.RPCMajor, p.RPCMinor, p.RPCPatch = kittruntime.RPCMajor, 0, 0
+		p.ArchiveSHA256 = nil
+		p.KittModelSHA256, p.KittModelSize = s.kitt.digest, s.kitt.size
+		p.KittKV, p.KittRPCKey, p.KittBackend = s.kitt.kv, s.kitt.key, s.kitt.nodes[id]
+	} else if n := s.nodes[id]; s.trellisRPC && n != nil && trellisEligible(n.device) {
 		p.Engine = "trellis"
 		p.ExperimentalGPU = trellisDesktop(n.device) && os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_GPU") == "1"
 		p.SourceCommit = llamaruntime.TrellisSourceCommit
@@ -73,6 +80,7 @@ func rpcIdentityChanged(old, next protocol.RuntimeCapability) bool {
 			old.RPCProtocolMajor != next.RPCProtocolMajor ||
 			old.RPCProtocolMinor != next.RPCProtocolMinor ||
 			old.RPCProtocolPatch != next.RPCProtocolPatch ||
+			old.KittModelSHA256 != next.KittModelSHA256 || old.KittBackend != next.KittBackend ||
 			!slices.Equal(old.RPCDevices, next.RPCDevices))
 }
 
@@ -81,7 +89,7 @@ func rpcIdentityChanged(old, next protocol.RuntimeCapability) bool {
 func (s *Server) SetTrellisRPC(enabled bool) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	enabled = enabled && s.buildCommit != "" && !s.fenced
+	enabled = enabled && s.buildCommit != "" && !s.fenced && s.kitt == nil
 	changed := s.trellisRPC != enabled
 	s.trellisRPC = enabled
 	count := 0

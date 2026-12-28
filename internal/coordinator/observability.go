@@ -18,7 +18,7 @@ type NodeObservation struct {
 }
 
 func (s *Server) Observations() []NodeObservation {
-	stats := s.rpcHub.Stats()
+	stats := s.combinedRPCStats()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	result := []NodeObservation{}

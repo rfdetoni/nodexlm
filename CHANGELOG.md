@@ -2,6 +2,13 @@
 
 O projeto está em fase alpha. Este registro descreve alterações do código, não uma certificação de execução em dispositivos físicos. As releases `nodexlm-edge` e `android-debug` são experimentais.
 
+## KITT Inference 0.2.13 — integração experimental
+
+- Motor Rust separado, revisão fixada, build Cargo.lock, API autenticada em loopback, readiness com modelo/backend/contexto/revisão reais.
+- RPC v3 por camadas em pool TLS separado, anúncio de capacidade, política assinada por pareamento, SHA-256 do GGUF, retirada e cancelamento sem fallback silencioso.
+- Candidatos Android ARM64 CPU F16 (Qwen2/Qwen3 densos) e Vulkan 1.3, com APK contendo executável separado, supervisão e memória/energia controladas. ARMv7 mantém stock.
+- Benchmark comparável KITT/llama.cpp e status do provisionamento por Guest. A carga inicial exige GGUF completo; a promoção padrão e a paridade física de GPUs/Android dependem de medição.
+
 ## CI de laboratório
 
 - Reutiliza cache Go e cache nativo Android limitado; APK integral em PR somente para mudanças nativas/build, Kotlin e recursos usam checks leves. APK assinado continua automático na main.

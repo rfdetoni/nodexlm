@@ -371,6 +371,25 @@ func serve(args []string) error {
 			return out
 		}
 		manager.SetRPCProvider(func() []dashboard.RPCGuest { return rpcGuests(false) })
+		manager.SetKittRPCController(func(ctx context.Context, path, kv, strategy string) (string, int, error) {
+			return s.SetKittRPCExcept(ctx, path, kv, strategy, excludedGuests)
+		}, s.ResetKittRPC, func() []dashboard.RPCGuest {
+			ready := s.KittRPCIdleNodes()
+			out := make([]dashboard.RPCGuest, 0, len(ready))
+			for _, profile := range s.DevicesSnapshot() {
+				if _, excluded := excludedGuests[profile.ID]; excluded {
+					continue
+				}
+				endpoint, ok := ready[profile.ID]
+				if !ok || profile.Status != "online" || profile.UnavailableReason != "" || protocol.ComputeAdmissionReason(profile) != "" || strings.HasPrefix(endpoint, "unix:") {
+					continue
+				}
+				memory := clusterplan.RPCMemory(profile)
+				out = append(out, dashboard.RPCGuest{ID: profile.ID, Name: profile.Name, Endpoint: endpoint, CapacityBytes: clusterplan.Budget(profile), BenchmarkIdentity: hardware.BenchmarkIdentity(profile), RPCDeviceKinds: append([]string(nil), profile.Runtime.RPCDevices...), RAMBudgetBytes: memory.RAM, GPUBudgetBytes: memory.GPU})
+			}
+			return out
+		})
+
 		if os.Getenv("NODEXLM_EXPERIMENTAL_TRELLIS_RPC") == "1" && protocol.ValidBuildCommit(buildCommit) {
 			manager.SetTrellisRPCController(s.SetTrellisRPC, func() []dashboard.RPCGuest { return rpcGuests(true) })
 		}
@@ -1037,6 +1056,7 @@ func localChat(args []string) error {
 	engineName := f.String("engine", "llama.cpp", "inference engine (see nodexlm runtimes)")
 	inferenceEndpoint := f.String("inference-endpoint", "", "existing local HTTP inference origin")
 	liteEndpoint := f.String("litert-endpoint", "http://127.0.0.1:9379", "already-running local LiteRT-LM server")
+	kittBackend := f.String("kitt-backend", "auto", "KITT compute backend: auto, cpu, cuda, vulkan or hip")
 	mistralBin := f.String("mistralrs-bin", "", "mistral.rs executable; requires NODEXLM_EXPERIMENTAL_MISTRALRS=1")
 	threads := f.Int("threads", 0, "CPU threads")
 	gpu := f.String("gpu-layers", "auto", "GPU layers")
@@ -1102,6 +1122,8 @@ func localChat(args []string) error {
 		if resolveErr != nil {
 			return resolveErr
 		}
+	case local.BackendKitt:
+		resolved = os.Getenv("NODEXLM_KITT_BIN")
 	case local.BackendMistralRS:
 		resolved = *mistralBin
 	case local.BackendLlamafile, local.BackendKoboldCPP, local.BackendIK, local.BackendOllama:
@@ -1113,7 +1135,7 @@ func localChat(args []string) error {
 	if trellis {
 		*engineName = local.BackendLlama
 	}
-	engine := &local.Managed{Backend: *engineName, Binary: resolved, TrellisRuntime: trellis, ModelPath: *path, VisionProjectorPath: *projector, Alias: filepath.Base(*path), Threads: cpu, ContextTokens: *contextTokens, GPULayers: *gpu, Idle: 0, MoECPU: *moeCPU, MoECPULayers: *moeCPULayers, MoECacheMiB: *moeCacheMiB}
+	engine := &local.Managed{Backend: *engineName, KittComputeBackend: *kittBackend, Binary: resolved, TrellisRuntime: trellis, ModelPath: *path, VisionProjectorPath: *projector, Alias: filepath.Base(*path), Threads: cpu, ContextTokens: *contextTokens, GPULayers: *gpu, Idle: 0, MoECPU: *moeCPU, MoECPULayers: *moeCPULayers, MoECacheMiB: *moeCacheMiB}
 	defer engine.Close()
 	c, cancel := ctx()
 	defer cancel()
@@ -1159,6 +1181,7 @@ func rpcNodeOnce(args []string) error {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
+	requestedRPCDevice := *device
 	if *threads < 0 || *threads > 256 {
 		return errors.New("--threads must be 0..256")
 	}
@@ -1196,6 +1219,7 @@ func rpcNodeOnce(args []string) error {
 	preflightCtx, preflightCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	profile := hardware.Collect(agent.Node.NodeID, nil)
 	profile.BuildCommit, profile.AppVersion = buildCommit, version
+	markKittCandidate(&profile, *backend, requestedRPCDevice, *bin == "" && *addr == "auto")
 	var directive protocol.UpdateDirective
 	status, preflightErr := cli.Request(preflightCtx, http.MethodPost, "/v1/nodes/heartbeat", profile, &directive)
 	preflightCancel()
@@ -1212,6 +1236,14 @@ func rpcNodeOnce(args []string) error {
 	}
 	if err := verifyHostRuntimePolicy(agent.Node, directive.Runtime); err != nil {
 		return err
+	}
+	if policyUsesKitt(directive.Runtime) {
+		if *bin != "" || *addr != "auto" {
+			return errors.New("KITT native policy requires managed binary and automatic private RPC endpoint")
+		}
+		c, stop := ctx()
+		defer stop()
+		return runKittGuest(c, cli, agent.Node, *dir, *backend, *device, *threads, *rpcCache, directive.Runtime.Policy, args)
 	}
 	trellis := policyUsesTrellis(directive.Runtime)
 	executable := *bin
@@ -1311,6 +1343,7 @@ func rpcNodeOnce(args []string) error {
 		profile.Runtime.Benchmark = true
 		profile.Runtime.ReconnectFailures = cli.ReconnectFailures.Load()
 		profile.Runtime.Version = llamaruntime.Version
+		markKittCandidate(&profile, *backend, requestedRPCDevice, *bin == "" && *addr == "auto")
 		if *bin == "" {
 			wire := llamaruntime.RPCWireVersion(trellis)
 			profile.Runtime.RPCProtocolMajor = int(wire[0])
@@ -1336,7 +1369,7 @@ func rpcNodeOnce(args []string) error {
 		}
 		if err == nil {
 			policyErr := verifyHostRuntimePolicy(agent.Node, directive.Runtime)
-			if policyErr == nil && (policyUsesTrellis(directive.Runtime) != trellis ||
+			if policyErr == nil && (policyUsesKitt(directive.Runtime) || policyUsesTrellis(directive.Runtime) != trellis ||
 				(trellis && selectedBackend != "cpu" && !policyAllowsTrellisGPU(directive.Runtime))) {
 				policyErr = errRuntimeSwitch
 			}

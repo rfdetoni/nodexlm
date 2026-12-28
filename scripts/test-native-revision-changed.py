@@ -20,6 +20,8 @@ class AndroidScope(unittest.TestCase):
             ({REV: {"commit": "b", "published": {"linux": "old"}}}, True),
             ({"android/app/src/main/cpp/native.cpp": "changed"}, True),
             ({"android/rpc-rust/src/lib.rs": "changed"}, True),
+            ({"internal/kittruntime/runtime.go": "changed"}, True),
+            ({"scripts/build-android-kitt-candidate.sh": "changed"}, True),
             ({"android/build.gradle.kts": "changed"}, True),
             ({"android/app/build.gradle.kts": "changed"}, True),
             ({"internal/llamaruntime/patches/unix-rpc.patch": "changed"}, True),

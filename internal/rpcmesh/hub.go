@@ -37,6 +37,7 @@ type idleTunnel struct {
 type relay struct {
 	nodeID                string
 	trellis               bool
+	opaque                bool
 	listener              net.Listener
 	socketDir             string
 	waiting               []*idleTunnel
@@ -70,9 +71,13 @@ type Hub struct {
 	nodes  map[string]*relay
 	closed bool
 	unix   bool
+	opaque bool
 }
 
 func NewHub() *Hub { return &Hub{nodes: make(map[string]*relay)} }
+
+// NewOpaqueHub forwards a distinct native protocol over TCP without interpreting GGML frames.
+func NewOpaqueHub() *Hub { return &Hub{nodes: make(map[string]*relay), opaque: true} }
 
 // ServeRuntimeTunnel transfers a connection to the relay after the
 // coordinator authenticates the Guest and selects its native runtime.
@@ -97,7 +102,7 @@ func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID 
 		var ln net.Listener
 		var err error
 		var dir string
-		if h.unix && !trellis {
+		if h.unix && !trellis && !h.opaque {
 			dir, err = os.MkdirTemp("", "nodexlm-relay-")
 			if err == nil {
 				ln, err = net.Listen("unix", filepath.Join(dir, "rpc.sock"))
@@ -113,7 +118,7 @@ func (h *Hub) ServeRuntimeTunnel(w http.ResponseWriter, r *http.Request, nodeID 
 			http.Error(w, "local RPC relay unavailable", 503)
 			return
 		}
-		item = &relay{nodeID: nodeID, trellis: trellis, epoch: relayEpoch.Add(1), listener: ln, socketDir: dir, waiting: make([]*idleTunnel, 0, rpcTunnelCapacity), ready: make(chan struct{}, 1), closed: make(chan struct{}), peers: make(map[net.Conn]struct{})}
+		item = &relay{nodeID: nodeID, trellis: trellis, opaque: h.opaque, epoch: relayEpoch.Add(1), listener: ln, socketDir: dir, waiting: make([]*idleTunnel, 0, rpcTunnelCapacity), ready: make(chan struct{}, 1), closed: make(chan struct{}), peers: make(map[net.Conn]struct{})}
 		h.nodes[nodeID] = item
 		go item.accept()
 	}
@@ -393,7 +398,9 @@ func bridgeTracked(a, b net.Conn, stats *relay) {
 	var id uint64
 	var changes <-chan struct{}
 	if stats != nil {
-		limit = rpcResponseTimeout()
+		if !stats.opaque {
+			limit = rpcResponseTimeout()
+		}
 		id, progress = stats.beginSession(limit > 0)
 		changes = progress.changed
 	}
@@ -412,7 +419,9 @@ func bridgeTracked(a, b net.Conn, stats *relay) {
 		var out io.Writer = stallBoundWriter{conn: dst, timeout: rpcWriteTimeout}
 		if stats != nil {
 			out = relayWriter{Writer: out, relay: stats, toGuest: toGuest}
-			out = rpcObservedWriter{Writer: out, progress: progress, request: toGuest}
+			if !stats.opaque {
+				out = rpcObservedWriter{Writer: out, progress: progress, request: toGuest}
+			}
 		}
 		_, _ = io.CopyBuffer(out, src, *buffer)
 		rpcCopyBuffers.Put(buffer)

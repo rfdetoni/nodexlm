@@ -226,7 +226,7 @@ func (m *Manager) measureInferenceDuration(ctx context.Context, settings Setting
 	if err != nil {
 		return InferenceSample{}, err
 	}
-	if settings.HostGPU == "cuda" && settings.GPULayers != "0" && discoverHostGPU(ctx, binary, "cuda") == "" {
+	if local.EffectiveBackend(settings.Backend) != local.BackendKitt && settings.HostGPU == "cuda" && settings.GPULayers != "0" && discoverHostGPU(ctx, binary, "cuda") == "" {
 		return InferenceSample{}, errors.New("explicit CUDA requires exactly one initialized native CUDA device")
 	}
 	draftPath, err := m.resolveDraftModel(settings)

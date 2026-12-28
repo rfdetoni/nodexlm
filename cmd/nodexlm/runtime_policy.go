@@ -5,6 +5,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
 )
@@ -22,6 +23,9 @@ func verifyHostRuntimePolicy(credential protocol.Credential, signed *protocol.Si
 		return err
 	}
 	p := signed.Policy
+	if p.Engine == kittruntime.Engine {
+		return validateKittPolicy(p)
+	}
 	wire := llamaruntime.RPCWireVersion(p.Engine == "trellis")
 	matchingWire := [3]byte{p.RPCMajor, p.RPCMinor, p.RPCPatch} == wire
 	if p.Engine == "trellis" {

@@ -12,20 +12,26 @@ import (
 // RuntimePolicy authorizes one reviewed native runtime for one enrolled
 // Guest. It does not provide executable paths, commands or download URLs.
 type RuntimePolicy struct {
-	ClusterID       string            `json:"cluster_id"`
-	Epoch           uint64            `json:"epoch"`
-	NodeID          string            `json:"node_id"`
-	HostBuildCommit string            `json:"host_build_commit"`
-	Engine          string            `json:"engine"`
-	ExperimentalGPU bool              `json:"experimental_gpu,omitempty"`
-	SourceCommit    string            `json:"source_commit"`
-	Release         string            `json:"release"`
-	RPCMajor        byte              `json:"rpc_major"`
-	RPCMinor        byte              `json:"rpc_minor"`
-	RPCPatch        byte              `json:"rpc_patch"`
-	ArchiveSHA256   map[string]string `json:"archive_sha256"`
-	IssuedAt        int64             `json:"issued_at"`
-	ExpiresAt       int64             `json:"expires_at"`
+	ClusterID         string            `json:"cluster_id"`
+	Epoch             uint64            `json:"epoch"`
+	NodeID            string            `json:"node_id"`
+	HostBuildCommit   string            `json:"host_build_commit"`
+	Engine            string            `json:"engine"`
+	ExperimentalGPU   bool              `json:"experimental_gpu,omitempty"`
+	SourceCommit      string            `json:"source_commit"`
+	Release           string            `json:"release"`
+	RPCMajor          byte              `json:"rpc_major"`
+	RPCMinor          byte              `json:"rpc_minor"`
+	RPCPatch          byte              `json:"rpc_patch"`
+	ArchiveSHA256     map[string]string `json:"archive_sha256"`
+	KittModelSHA256   string            `json:"kitt_model_sha256,omitempty"`
+	KittModelSize     int64             `json:"kitt_model_size,omitempty"`
+	KittBackend       string            `json:"kitt_backend,omitempty"`
+	KittKV            string            `json:"kitt_kv,omitempty"`
+	KittLlamaNumerics bool              `json:"kitt_llama_numerics,omitempty"`
+	KittRPCKey        string            `json:"kitt_rpc_key,omitempty"`
+	IssuedAt          int64             `json:"issued_at"`
+	ExpiresAt         int64             `json:"expires_at"`
 }
 
 type SignedRuntimePolicy struct {

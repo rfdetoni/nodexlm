@@ -29,6 +29,7 @@ func RuntimeRegistry() []RuntimeDescriptor {
 	return []RuntimeDescriptor{
 		{"llama.cpp", "llama.cpp", "managed / tensor-rpc", "gguf", "pinned-managed", true},
 		{"trellis", "Strix / Agention Trellis", "managed Host / experimental matched tensor-rpc", "gguf", "pinned-managed-experimental", true},
+		{BackendKitt, "KITT Inference", "managed Host / whole-layer RPC / whole-model worker", "openai", "pinned-source-managed-experimental", false},
 		{"mistralrs", "mistral.rs", "managed host / whole-model worker", "openai", "pinned-managed-experimental", false},
 		{"ollama", "Ollama", "managed Host / whole-model worker", "openai", "pinned-managed-cpu-experimental", false},
 		{"vllm", "vLLM", "whole-model worker", "openai", "pinned-python-macos-arm64 / linux-amd64-cuda-experimental", false},

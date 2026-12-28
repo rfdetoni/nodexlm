@@ -23,9 +23,12 @@ import (
 )
 
 type Engine struct {
-	BackendURL string
-	HTTP       *http.Client
-	APIKey     string // Per-process token of the managed llama-server.
+	KittExpectedAlias, KittExpectedBackend string
+	KittExpectedContext                    int
+	KittReadyStatus                        KittStatus
+	BackendURL                             string
+	HTTP                                   *http.Client
+	APIKey                                 string // Per-process token of the managed llama-server.
 }
 
 func New(backend string) (*Engine, error) {

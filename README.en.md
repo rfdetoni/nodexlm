@@ -87,3 +87,5 @@ Release signing, the immutable Homebrew/WinGet preview, and physical-device acce
 In **Models**, download or import a small GGUF; in **Inference**, save a conservative llama.cpp configuration, load without distribution and test **Chat**. Then pair a desktop/Android Guest, confirm RPC readiness in **Devices**, unload, enable distribution, save and reload. Compare identical workloads with and without Guests. Speed and Capacity strategies optimize different objectives; integrated GPU and system memory must not be added blindly.
 
 [Documentation index](docs/en/INDEX.md) · [Visual walkthrough and real screenshot generator](docs/en/VISUAL_GUIDE.md) · [CLI and configuration reference](docs/en/CLI.md) · [Runtime manifest](internal/llamaruntime/revision.json). Alternative inference engines do not automatically share GGML layers. Portuguese guides are available from [the PT-BR index](docs/DOCUMENTATION.md).
+
+**Experimental KITT Inference integration:** see [KITT native stage RPC](docs/KITT_INFERENCE.md). Separate pinned runtime and authenticated TLS transport, with whole verified checkpoints on Guests. Uses RustingStrata by Vasyl Trefilov.

@@ -38,7 +38,7 @@ func EffectiveBackend(name string) string {
 
 // ManagedWholeModelBackend identifies adapters with no shared tensor ABI.
 func ManagedWholeModelBackend(name string) bool {
-	return name == BackendMistralRS || IsOptionalCPUBackend(name)
+	return name == BackendMistralRS || name == BackendKitt || IsOptionalCPUBackend(name)
 }
 
 func IsOptionalCPUBackend(name string) bool {
@@ -127,6 +127,8 @@ func (m *Managed) backendLaunch(port, nctx, threads int, gpu string, meta GGUFIn
 		}
 		return backendLaunchSpec{Binary: m.Binary, Args: args, Env: []string{"LLAMA_API_KEY=" + key},
 			APIKey: key, ReadyPath: "/health", Timeout: timeout}, nil
+	case BackendKitt:
+		return m.kittLaunch(port, nctx, threads, gpu, meta)
 	case BackendLlamafile, BackendKoboldCPP, BackendIK, BackendOllama:
 		return m.optionalBackendLaunch(port, nctx, threads, gpu, meta)
 	case BackendMistralRS:
@@ -196,6 +198,10 @@ func backendIsReady(backend string, response *http.Response) bool {
 		}
 		return json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&version) == nil && version.Version == "0.40.19"
 	}
+	if backend == BackendKitt {
+		_, ok := kittStatus(response)
+		return ok
+	}
 	if backend != BackendMistralRS {
 		return true
 	}
@@ -217,6 +223,8 @@ func backendIsReady(backend string, response *http.Response) bool {
 
 func (m *Managed) normalizeModel(req *protocol.ChatRequest) {
 	switch EffectiveBackend(m.Backend) {
+	case BackendKitt:
+		req.Model = m.kittAlias()
 	case BackendMistralRS:
 		req.Model = "default"
 	case BackendOllama:
@@ -229,6 +237,8 @@ func (m *Managed) normalizeModel(req *protocol.ChatRequest) {
 func (m *Managed) normalizeOpenAI(body []byte) ([]byte, error) {
 	var model string
 	switch EffectiveBackend(m.Backend) {
+	case BackendKitt:
+		model = m.kittAlias()
 	case BackendMistralRS:
 		model = "default"
 	case BackendOllama:

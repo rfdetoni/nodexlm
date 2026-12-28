@@ -19,7 +19,9 @@ def main():
     args = parser.parse_args()
     patch_paths = ["internal/llamaruntime/patches"]
     if args.android or args.android_pr:
-        patch_paths = ["internal/llamaruntime/patches/unix-rpc.patch", "internal/llamaruntime/patches/arm32-rpc-wire.patch"]
+        patch_paths = ["internal/llamaruntime/patches/unix-rpc.patch", "internal/llamaruntime/patches/arm32-rpc-wire.patch",
+                       "internal/kittruntime/runtime.go", "scripts/build-android-kitt-candidate.sh",
+                       "scripts/package-android-kitt-worker.sh", "scripts/verify-android-kitt.py"]
     if args.android_pr:
         patch_paths += [
             "android/app/src/main/cpp/",

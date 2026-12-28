@@ -5,15 +5,20 @@
 | Motor | Status | Distribuição entre Hosts/Guests | Hardware |
 |---|---|---|---|
 | llama.cpp | Padrão e mantido | RPC autenticado pelo NodexLM | Linux, Windows, macOS, Android conforme backend |
+| KITT Inference | Experimental, revisão 0.2.13 fixada | RPC próprio por camadas, túnel TLS; não é GGML | Host Linux/Windows x64; Guests desktop e candidatos Android ARM64 |
 | mistral.rs | **Experimental, somente Host** | **Não** usa o RPC GGML/NodexLM | Conforme binário mistral.rs instalado no Host |
 | Llamafile, KoboldCpp, ik_llama.cpp | Gerenciados sob demanda conforme plataforma | Somente Host no painel | CPU |
 | Ollama | Experimental, conforme plataforma | Somente Host no painel | CPU no caminho gerenciado |
 | MLC LLM | Avaliação para Android | Não implementada neste caminho | A investigar: OpenCL/Adreno/Mali |
 
 O backend não pode ser alterado com modelo carregado. Nenhum motor alternativo
-compartilha automaticamente tensores com Guests do llama.cpp. O Go permanece
+compartilha automaticamente tensores com Guests do llama.cpp. O KITT utiliza um protocolo nativo diferente e uma política assinada de provisionamento. O Go permanece
 responsável pela API autenticada, coordenação, gerenciamento de modelos e ciclo
 de vida dos processos. O motor nativo roda em processo separado. Consulte `nodexlm runtimes --help` para catálogo/provisionamento da versão instalada. A disponibilidade de um motor não garante compatibilidade com um GGUF, driver ou cluster misto.
+
+## Habilitar KITT Inference
+
+Veja [guia KITT](KITT_INFERENCE.md) para seleção automática de backend, limites do RPC, provisionamento, Android e benchmark.
 
 ## Habilitar mistral.rs (opt-in)
 

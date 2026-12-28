@@ -29,14 +29,22 @@ func trellisHostSettings(s Settings) Settings {
 // explicitly selected model. Context preference is retained; model-specific
 // options are reset rather than accidentally applied to unrelated weights.
 func automaticModelSettings(previous Settings, model string) Settings {
+	backend, distributed := local.BackendLlama, true
+	contextTokens := max(256, previous.ContextTokens)
+	if local.EffectiveBackend(previous.Backend) == local.BackendKitt {
+		backend, distributed = local.BackendKitt, previous.Distributed
+		if !distributed && previous.ContextTokens == 0 {
+			contextTokens = 0
+		}
+	}
 	return Settings{
-		Backend:           local.BackendLlama,
+		Backend:           backend,
 		Model:             model,
 		Threads:           min(256, max(1, hardware.PhysicalCPUCount())),
-		ContextTokens:     max(256, previous.ContextTokens),
+		ContextTokens:     contextTokens,
 		GPULayers:         "auto",
 		HostGPU:           "auto",
-		Distributed:       true,
+		Distributed:       distributed,
 		PlacementStrategy: "speed",
 		ParallelSlots:     1,
 		FlashAttention:    "auto",

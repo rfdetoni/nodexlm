@@ -11,6 +11,22 @@ import java.util.Base64
 class HostRuntimePolicyTest {
     private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it.toInt() and 255) }
 
+    @Test fun kittSignedSelectionChecksBackendAndModel() {
+        val policy = JSONObject().put("engine", "kitt-inference")
+            .put("kitt_model_sha256", "a".repeat(64)).put("kitt_model_size", 100)
+            .put("kitt_kv", "f16").put("kitt_rpc_key", "b".repeat(64)).put("kitt_backend", "cpu")
+        val selection = KittPlacement.parse(policy)
+        assertTrue(selection.same(KittPlacement.parse(policy)))
+        policy.put("kitt_rpc_key", "c".repeat(64))
+        assertTrue(!selection.same(KittPlacement.parse(policy)))
+        policy.put("kitt_kv", "q8")
+        assertTrue(runCatching { KittPlacement.parse(policy) }.isFailure)
+        policy.put("kitt_backend", "vulkan")
+        assertTrue(runCatching { KittPlacement.parse(policy) }.isSuccess)
+        policy.put("kitt_model_sha256", "../model")
+        assertTrue(runCatching { KittPlacement.parse(policy) }.isFailure)
+    }
+
     @Test fun verifiesOriginalBytesAndRejectsTampering() {
         val key = Ed25519PrivateKeyParameters(ByteArray(32) { it.toByte() }, 0)
         val payload = ("nodexlm/runtime-policy/v1\u0000" +

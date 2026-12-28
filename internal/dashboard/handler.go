@@ -236,7 +236,11 @@ func (d *Dashboard) Handler() http.Handler {
 		reply(w, 200, local.RuntimeRegistry())
 	}))
 	mux.HandleFunc("GET /api/status", d.api(func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, map[string]any{"runtime": d.Manager.State(), "settings": d.Manager.Settings(), "download": d.Manager.DownloadState()})
+		runtimeState := d.Manager.State()
+		if d.Cluster != nil {
+			runtimeState["kitt_provision"] = d.Cluster.KittProvisionSnapshot()
+		}
+		reply(w, 200, map[string]any{"runtime": runtimeState, "settings": d.Manager.Settings(), "download": d.Manager.DownloadState()})
 	}))
 	mux.HandleFunc("GET /api/cluster", d.api(func(w http.ResponseWriter, r *http.Request) {
 		host := d.hostSnapshot()

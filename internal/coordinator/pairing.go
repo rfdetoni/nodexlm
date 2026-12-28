@@ -193,6 +193,6 @@ func (s *Server) revokeNode(w http.ResponseWriter, r *http.Request) {
 			s.notifyLocked(j.ID)
 		}
 	}
-	s.rpcHub.Remove(id)
+	s.removeRPCNode(id)
 	respond(w, 200, map[string]string{"status": "revoked"})
 }

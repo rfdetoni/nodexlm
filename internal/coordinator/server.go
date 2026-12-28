@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
 	"github.com/rfdetoni/nodexlm/internal/pairing"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
@@ -72,6 +73,8 @@ type Server struct {
 	pair               *pairing.Session
 	certDER            []byte
 	rpcHub             *rpcmesh.Hub
+	kittHub            *rpcmesh.Hub
+	kitt               *kittPlacement
 	rpcMicrobench      func(string)
 	rpcDrain           func(string)
 	modelCacheDir      string
@@ -105,6 +108,7 @@ func New(adminToken, enrollmentToken string) (*Server, error) {
 		jobs:               map[string]*protocol.Job{},
 		logger:             slog.Default(),
 		rpcHub:             rpcmesh.NewHub(),
+		kittHub:            rpcmesh.NewOpaqueHub(),
 		modelCacheSlots:    make(chan struct{}, 4),
 	}, nil
 }
@@ -163,6 +167,7 @@ func (s *Server) handler(administrative bool) http.Handler {
 	mux.HandleFunc("POST /v1/nodes/cache/announce", s.announcePeerCache)
 	mux.HandleFunc("GET /v1/nodes/cache/peers/{sha256}", s.peerCacheLookup)
 	mux.HandleFunc("GET /v1/nodes/cache/{sha256}", s.nodeModelCache)
+	mux.HandleFunc("GET /v1/nodes/kitt/model/{sha256}", s.nodeKittModel)
 	mux.HandleFunc("POST /v1/nodes/lease", s.lease)
 	mux.HandleFunc("CONNECT /v1/nodes/rpc/tunnel", s.rpcTunnel)
 	mux.HandleFunc("POST /v1/nodes/result/{id}", s.result)
@@ -266,7 +271,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 // Validates every externally supplied resource field before it is persisted
 // or included in memory planning. Server-owned identity/status are overwritten.
 func validDevice(d protocol.Device) bool {
-	if len(d.Name) == 0 || len(d.Name) > 100 || len(d.AppVersion) > 80 || (d.BuildCommit != "" && !protocol.ValidBuildCommit(d.BuildCommit)) ||
+	if (d.Runtime.KittModelSHA256 != "" && !protocol.IsSHA256Hex(d.Runtime.KittModelSHA256)) || (d.Runtime.KittBackend != "" && d.Runtime.KittBackend != "cpu" && d.Runtime.KittBackend != "cuda" && d.Runtime.KittBackend != "vulkan" && d.Runtime.KittBackend != "hip") || len(d.Name) == 0 || len(d.Name) > 100 || len(d.AppVersion) > 80 || (d.BuildCommit != "" && !protocol.ValidBuildCommit(d.BuildCommit)) ||
 		len(d.Platform) == 0 || len(d.Platform) > 30 ||
 		len(d.Architecture) > 100 || len(d.Models) > 128 || len(d.DecisionModels) > 32 ||
 		len(d.GPUs) > 16 || d.CPUCount < 1 || d.CPUCount > 4096 ||
@@ -522,13 +527,19 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.Runtime.Engine != "" {
 				if rpcIdentityChanged(n.device.Runtime, req.Runtime) {
-					s.rpcHub.Remove(id)
+					s.removeRPCNode(id)
 				}
 				n.device.Runtime.TrellisAndroidCandidate = req.Runtime.TrellisAndroidCandidate
 				n.device.Runtime.Installed = req.Runtime.Installed
 				n.device.Runtime.Engine = req.Runtime.Engine
 				n.device.Runtime.Version = req.Runtime.Version
 				n.device.Runtime.RPCSourceCommit = req.Runtime.RPCSourceCommit
+				n.device.Runtime.KittModelSHA256 = req.Runtime.KittModelSHA256
+				n.device.Runtime.KittBackend = req.Runtime.KittBackend
+				n.device.Runtime.KittRPCCPUCandidate = req.Runtime.KittRPCCPUCandidate
+				n.device.Runtime.KittRPCAndroidCandidate = req.Runtime.KittRPCAndroidCandidate
+				n.device.Runtime.KittRPCDesktopCandidate = req.Runtime.KittRPCDesktopCandidate
+				n.device.Runtime.KittRPCVulkanCandidate = req.Runtime.KittRPCVulkanCandidate
 				n.device.Runtime.RPCProtocolMajor = req.Runtime.RPCProtocolMajor
 				n.device.Runtime.RPCProtocolMinor = req.Runtime.RPCProtocolMinor
 				n.device.Runtime.RPCProtocolPatch = req.Runtime.RPCProtocolPatch
@@ -803,10 +814,16 @@ func (s *Server) Cleanup(ctx context.Context) {
 
 // RPCEndpoints returns the loopback-only RPC endpoints whose Guests have
 // active authenticated connections. Each endpoint represents one remote node.
-func (s *Server) RPCNodes() map[string]string              { return s.rpcHub.ReadyNodes() }
+func (s *Server) RPCNodes() map[string]string {
+	out := s.rpcHub.ReadyNodes()
+	for id, endpoint := range s.kittHub.ReadyNodes() {
+		out[id] = endpoint
+	}
+	return out
+}
 func (s *Server) RPCIdleNodes() map[string]string          { return s.rpcHub.IdleNodes() }
-func (s *Server) RPCStats() map[string]rpcmesh.TunnelStats { return s.rpcHub.Stats() }
-func (s *Server) CloseRPC()                                { s.rpcHub.Close() }
+func (s *Server) RPCStats() map[string]rpcmesh.TunnelStats { return s.combinedRPCStats() }
+func (s *Server) CloseRPC()                                { s.ResetKittRPC(); s.rpcHub.Close(); s.kittHub.Close() }
 func (s *Server) SetRPCMicrobenchCallbacks(start, drain func(string)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -840,6 +857,19 @@ func (s *Server) rpcTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	if n.device.Status == "draining" {
 		fail(w, http.StatusServiceUnavailable, "RPC Guest draining")
+		return
+	}
+	if s.kitt != nil && s.kitt.nodes[id] != "" {
+		if !s.kittSelectedLocked(id) || !s.kittRuntimeMatchesLocked(id, n.device.Runtime) {
+			fail(w, http.StatusServiceUnavailable, "KITT runtime switch or verified checkpoint required")
+			return
+		}
+		n.device.LastSeen = time.Now()
+		s.kittHub.ServeRuntimeTunnel(w, r, id, false)
+		return
+	}
+	if n.device.Runtime.Engine == kittruntime.Engine {
+		fail(w, http.StatusServiceUnavailable, "KITT placement inactive")
 		return
 	}
 	trellis := trellisEligible(n.device) && s.trellisRPC
@@ -913,7 +943,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	if rpcIdentityChanged(n.device.Runtime, profile.Runtime) {
 		// Never reuse an idle tunnel from an earlier native ABI.
-		s.rpcHub.Remove(id)
+		s.removeRPCNode(id)
 	}
 	n.admission.Observe(profile, profile.LastSeen)
 	n.device = profile
@@ -921,6 +951,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	authInfo := s.authoritySnapshotLocked()
 	runtimePolicy := s.runtimePolicyLocked(id)
 	start, drain := s.rpcMicrobench, s.rpcDrain
+	if profile.Runtime.Engine == kittruntime.Engine || (s.kitt != nil && s.kitt.nodes[id] != "") {
+		start = nil
+	}
 	var measurement rpcmesh.Measurement
 	history := s.measurements[id]
 	if len(history) != 0 {
@@ -952,7 +985,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 
 // DevicesSnapshot returns an immutable copy for the localhost dashboard.
 func (s *Server) DevicesSnapshot() []protocol.Device {
-	ready := s.rpcHub.ReadyNodes()
+	ready := s.RPCNodes()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]protocol.Device, 0, len(s.nodes))

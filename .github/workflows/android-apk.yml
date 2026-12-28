@@ -18,6 +18,10 @@ on:
       - 'internal/llamaruntime/patches/unix-rpc.patch'
       - 'internal/llamaruntime/patches/arm32-rpc-wire.patch'
       - 'scripts/build-android-trellis-candidate.sh'
+      - 'scripts/build-android-kitt-candidate.sh'
+      - 'scripts/package-android-kitt-worker.sh'
+      - 'scripts/verify-android-kitt.py'
+      - 'internal/kittruntime/runtime.go'
       - 'internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch'
       - 'internal/llamaruntime/patches/trellis-android-unix.patch'
       - 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp'
@@ -46,6 +50,10 @@ on:
       - 'internal/llamaruntime/patches/unix-rpc.patch'
       - 'internal/llamaruntime/patches/arm32-rpc-wire.patch'
       - 'scripts/build-android-trellis-candidate.sh'
+      - 'scripts/build-android-kitt-candidate.sh'
+      - 'scripts/package-android-kitt-worker.sh'
+      - 'scripts/verify-android-kitt.py'
+      - 'internal/kittruntime/runtime.go'
       - 'internal/llamaruntime/patches/trellis-arm32-rpc-wire.patch'
       - 'internal/llamaruntime/patches/trellis-android-unix.patch'
       - 'internal/llamaruntime/testdata/trellis-rpc-tensors.cpp'
@@ -323,6 +331,7 @@ jobs:
             -PnodexVersionName='${{ steps.version.outputs.name }}' \
             -PnodexVersionCode='${{ steps.version.outputs.code }}' \
             -PnodexRustRpc='true' \
+            -PnodexKitt='true' \
             -PnodexKleidiAi='true' \
             -PnodexTrellis=true \
             :app:assembleDebug
@@ -350,6 +359,7 @@ jobs:
           "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt" dump badging "$apk" | grep -Fq "sdkVersion:'29'"
           "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" verify "$apk"
           bash scripts/verify-android-pages.sh "$apk"
+          python3 scripts/verify-android-kitt.py "$apk"
           mkdir -p dist
           cp "$apk" "dist/NodexLM-${{ steps.version.outputs.name }}-android10-plus-debug.apk"
           sha256sum dist/*-debug.apk > dist/SHA256SUMS-debug.txt
@@ -410,6 +420,7 @@ jobs:
             -PnodexVersionName='${{ steps.version.outputs.name }}' \
             -PnodexVersionCode='${{ steps.version.outputs.code }}' \
             -PnodexRustRpc='true' \
+            -PnodexKitt='true' \
             -PnodexKleidiAi='true' \
             :app:assembleRelease
 
@@ -453,6 +464,7 @@ jobs:
             exit 1
           }
           bash scripts/verify-android-pages.sh "$apk"
+          python3 scripts/verify-android-kitt.py "$apk"
           mkdir -p dist
           cp "$apk" dist/NodexLM-android-universal.apk
           (cd dist && sha256sum NodexLM-android-universal.apk > SHA256SUMS-android.txt)

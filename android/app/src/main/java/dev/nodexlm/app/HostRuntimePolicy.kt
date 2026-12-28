@@ -58,8 +58,9 @@ internal object HostRuntimePolicy {
     // Call only after the enrolled TLS certificate and node credentials
     // have authenticated the response. Never accept a replacement authority.
     @Synchronized
-    fun verifyResponse(context: Context, node: String, response: JSONObject): String {
+    fun verifyResponse(context: Context, node: String, response: JSONObject, mode: String = context.getSharedPreferences("nodexlm", Context.MODE_PRIVATE).getString("rpc_mode", "auto").orEmpty()): String {
         try {
+            response.remove("verified_kitt_policy")
             val required = response.optString("required_build_commit")
             val envelope = response.optJSONObject("runtime_policy")
             if (envelope == null) {
@@ -96,7 +97,18 @@ internal object HostRuntimePolicy {
                     p.getString("release") == TrellisAndroidWorker.RELEASE &&
                     p.getInt("rpc_major") == 10 && p.getInt("rpc_minor") == 0 &&
                     p.getInt("rpc_patch") == 3
-                require(stock || trellis) { "Incompatible native runtime policy" }
+                val kitt = engine == "kitt-inference" && KittAndroidWorker.available(context) &&
+                    p.getString("source_commit") == KittAndroidWorker.SOURCE &&
+                    p.getString("release") == KittAndroidWorker.RELEASE &&
+                    p.getInt("rpc_major") == KittAndroidWorker.RPC_MAJOR &&
+                    p.getInt("rpc_minor") == 0 && p.getInt("rpc_patch") == 0
+                require(stock || trellis || kitt) { "Incompatible native runtime policy" }
+                if (kitt) {
+                    val placement = KittPlacement.parse(p)
+                    require(if (placement.backend == "cpu") KittAndroidWorker.cpuCandidate(context, mode)
+                        else KittAndroidWorker.vulkanCandidate(context, mode)) { "KITT backend unavailable on Android" }
+                    response.put("verified_kitt_policy", p)
+                }
             }
             if (bootstrap) {
                 check(prefs.edit().putString("runtime_authority_key", key)
@@ -109,13 +121,16 @@ internal object HostRuntimePolicy {
     }
 
     fun preflight(context: Context, endpoint: String, node: String, token: String,
-                  name: String, cert: ByteArray): JSONObject {
+                  name: String, cert: ByteArray, mode: String): JSONObject {
         val device = JSONObject().put("name", name.take(80)).put("platform", "android")
             .put("architecture", if (android.os.Process.is64Bit()) "arm64-v8a" else "armeabi-v7a")
             .put("cpu_count", Runtime.getRuntime().availableProcessors())
             .put("build_commit", BuildConfig.NODEX_BUILD_COMMIT)
             .put("app_version", BuildConfig.VERSION_NAME)
-            .put("runtime", JSONObject().put("trellis_android_candidate", TrellisAndroidWorker.available(context)))
+            .put("runtime", JSONObject().put("trellis_android_candidate", TrellisAndroidWorker.available(context))
+                .put("kitt_rpc_android_candidate", KittAndroidWorker.available(context))
+                .put("kitt_rpc_cpu_candidate", KittAndroidWorker.cpuCandidate(context, mode))
+                .put("kitt_rpc_vulkan_candidate", KittAndroidWorker.vulkanCandidate(context, mode)))
         val c = URL(endpoint.trimEnd('/') + "/v1/nodes/heartbeat").openConnection() as HttpsURLConnection
         try {
             PinnedHostTls.configure(c, cert)
@@ -130,7 +145,7 @@ internal object HostRuntimePolicy {
             c.outputStream.use { it.write(device.toString().toByteArray(Charsets.UTF_8)) }
             check(c.responseCode == 200) { "Host preflight HTTP ${c.responseCode}" }
             val response = JSONObject(c.inputStream.use(::readBounded))
-            val engine = verifyResponse(context, node, response)
+            val engine = verifyResponse(context, node, response, mode)
             return response.put("verified_engine", engine)
         } finally {
             c.disconnect()

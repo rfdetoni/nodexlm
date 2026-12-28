@@ -88,5 +88,13 @@ func nativeHealthReady(ctx context.Context, endpoint *Engine, path, backend stri
 		return false
 	}
 	defer res.Body.Close()
+	if backend == BackendKitt {
+		status, ready := kittStatus(res)
+		if !ready || status.LoadedModel != endpoint.KittExpectedAlias || (endpoint.KittExpectedContext > 0 && status.ContextWindow != endpoint.KittExpectedContext) || status.Backend != endpoint.KittExpectedBackend {
+			return false
+		}
+		endpoint.KittReadyStatus = status
+		return true
+	}
 	return backendIsReady(backend, res)
 }

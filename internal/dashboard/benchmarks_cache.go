@@ -14,6 +14,7 @@ import (
 
 	"github.com/rfdetoni/nodexlm/internal/catalog"
 	"github.com/rfdetoni/nodexlm/internal/llamaruntime"
+	"github.com/rfdetoni/nodexlm/internal/local"
 )
 
 // Invalidate performance samples on metadata or sampled content changes.
@@ -58,6 +59,10 @@ func (m *Manager) benchmarkSignature(s Settings, model string) string {
 	if s.PrimaryNode == "auto" {
 		s.PrimaryNode = ""
 	}
+	runtimeVersion, bundle := llamaruntime.Version, llamaruntime.BundledRPCRelease()
+	if local.EffectiveBackend(s.Backend) == local.BackendKitt {
+		runtimeVersion, bundle = local.KittVersion, local.KittRevision
+	}
 	value, err := json.Marshal(struct {
 		Options  Settings `json:"options"`
 		Bytes    int64    `json:"bytes"`
@@ -69,7 +74,7 @@ func (m *Manager) benchmarkSignature(s Settings, model string) string {
 		Parts      []byte `json:"parts"`
 		Trellis    string `json:"trellis"`
 		TrellisRPC string `json:"trellis_rpc"`
-	}{s, info.Size(), info.ModTime().UnixNano(), llamaruntime.Version, llamaruntime.BundledRPCRelease(), 7, parts.Sum(nil), llamaruntime.TrellisSourceCommit, llamaruntime.TrellisRPCRelease})
+	}{s, info.Size(), info.ModTime().UnixNano(), runtimeVersion, bundle, 7, parts.Sum(nil), llamaruntime.TrellisSourceCommit, llamaruntime.TrellisRPCRelease})
 	if err != nil {
 		return ""
 	}
