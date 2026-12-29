@@ -10,14 +10,19 @@ no silent fallback from a failed KITT placement.
   F16 KV) and a Vulkan-stage candidate on devices reporting Vulkan 1.3.
 - Android ARMv7 retains the stock runtime, not KITT distribution.
 - The Host sends the exact runtime revision, backend, checkpoint SHA-256,
-  size, KV policy and scoped key. Android verifies all fields and downloads the
-  whole file privately through the enrolled TLS-pinned Host. An opt-in
-  persistent weight cache is rehashed before each use; ephemeral copies are
-  removed after stopping. No downloaded executable is run.
+  size, KV policy and scoped key. For an eligible dense CPU stage, the signed
+  payload additionally binds its exact layer interval and native identity of
+  the full checkpoint; only its compact tensor artifact is downloaded.
+  Vulkan and unqualified architectures retain the full-file route. Transfers
+  resume a contiguous private prefix using the digest-bound ETag and exact
+  Range response; final SHA-256 verification precedes atomic publication.
+  An opt-in persistent weight cache is rehashed before each use; ephemeral
+  copies are removed after stopping. No downloaded executable is run.
 - The Rust TLS relay permits only a private Unix socket (stock) or IPv4 loopback
   TCP (KITT). KITT uses one tunnel and no GGML compression protocol.
   The binary is considered ready only after a successful native v3 HELLO checks
-  source build, backend and the complete framed checkpoint identity.
+  source build, backend and the complete framed checkpoint identity (the
+  scoped artifact's raw digest and range were checked before listening).
 - CPU and GPU stages honor mobile memory reserves; policy renewals, foreground
   lifecycle, screen-off locks and thermal/battery/memory drain remain in the
   existing Guest service.
@@ -54,7 +59,7 @@ Android hardware. Before treating a device as faster than stock, validate:
 3. Signed placement withdrawal/reload, screen-off, thermal drain, battery and
    network interruption. Confirm the child terminates and the stock runtime
    restarts only on the signed Host transition.
-4. Cold checkpoint transfer, subsequent verified cache hit, wrong digest,
-   low-storage and limited-memory refusal. Do not sum shared GPU and system RAM.
+4. Cold scoped checkpoint transfer, resumed byte range, subsequent verified
+   cache hit, wrong digest, out-of-range LOAD, low-storage and limited-memory refusal. Do not sum shared GPU and system RAM.
 
 No physical speed claim is implied by an APK offering the candidate.

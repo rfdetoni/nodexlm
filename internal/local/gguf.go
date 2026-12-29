@@ -25,6 +25,8 @@ type GGUFInfo struct {
 	EmbeddingLength uint32   `json:"embedding_length,omitempty"`
 	HeadCount       uint32   `json:"head_count,omitempty"`
 	KVHeadCount     uint32   `json:"kv_head_count,omitempty"`
+	KeyLength       uint32   `json:"key_length,omitempty"`
+	ValueLength     uint32   `json:"value_length,omitempty"`
 	BlockCount      uint32   `json:"block_count,omitempty"`
 	ExpertCount     uint32   `json:"expert_count,omitempty"`
 	ActiveExperts   uint32   `json:"active_experts,omitempty"`
@@ -278,7 +280,7 @@ func inspectGGUF(path string, validate func(uint32, string) error) (GGUFInfo, er
 		if err != nil {
 			return GGUFInfo{}, err
 		}
-		capture := strings.HasSuffix(key, ".pooling_type") || key == "general.architecture" || strings.HasSuffix(key, ".expert_count") || strings.HasSuffix(key, ".expert_used_count") || strings.HasSuffix(key, ".block_count") || strings.HasSuffix(key, ".embedding_length") || strings.HasSuffix(key, ".attention.head_count") || strings.HasSuffix(key, ".attention.head_count_kv")
+		capture := strings.HasSuffix(key, ".pooling_type") || key == "general.architecture" || strings.HasSuffix(key, ".expert_count") || strings.HasSuffix(key, ".expert_used_count") || strings.HasSuffix(key, ".block_count") || strings.HasSuffix(key, ".embedding_length") || strings.HasSuffix(key, ".attention.head_count") || strings.HasSuffix(key, ".attention.head_count_kv") || strings.HasSuffix(key, ".attention.key_length") || strings.HasSuffix(key, ".attention.value_length")
 		value, text, err := g.value(kind, capture)
 		if err != nil {
 			return GGUFInfo{}, fmt.Errorf("GGUF metadata %s: %w", key, err)
@@ -311,6 +313,8 @@ func inspectGGUF(path string, validate func(uint32, string) error) (GGUFInfo, er
 	result.EmbeddingLength = values[result.Architecture+".embedding_length"]
 	result.HeadCount = values[result.Architecture+".attention.head_count"]
 	result.KVHeadCount = values[result.Architecture+".attention.head_count_kv"]
+	result.KeyLength = values[result.Architecture+".attention.key_length"]
+	result.ValueLength = values[result.Architecture+".attention.value_length"]
 	if validate != nil {
 		pos := g.position()
 		if err := g.validateTensorTypes(tensorCount, validate); err != nil {

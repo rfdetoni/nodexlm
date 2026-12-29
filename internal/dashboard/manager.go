@@ -135,63 +135,65 @@ type Download struct {
 }
 
 type Manager struct {
-	poolCancel            context.CancelFunc
-	mu                    sync.Mutex
-	poolMu                sync.Mutex
-	modelInventory        local.ModelInventory
-	applyMu               sync.Mutex
-	residents             map[string]*residentModel
-	closed                bool
-	samples               map[string]InferenceSample
-	microbenchAttempts    map[string]time.Time
-	microbenchDrift       int
-	loadFingerprint       string
-	loadedTopology        *inferenceTopology
-	activityWindow        []activityObservation
-	generationPhases      map[uint64]string
-	microbenchNode        string
-	generationTokens      uint64
-	generationBuckets     [8]uint64
-	generationCount       uint64
-	generationErrors      uint64
-	generationSeconds     float64
-	chatMu                sync.RWMutex
-	admission             chan struct{}
-	generationRequests    int
-	dir, modelDir, binary string
-	settings              Settings
-	engine                *local.Managed
-	current               string
-	nativeSystemInfo      string
-	loading               bool
-	unloading             bool
-	loadPhase             string
-	loadError             string
-	loadStartedAt         time.Time
-	phaseStartedAt        time.Time
-	loadRPCNodes          []string
-	loadUploadPlan        *inferenceTopology
-	lastLoad              *modelLoadReport
-	loadRPCBaseline       map[string]rpcmesh.TunnelStats
-	loadedRPCSessions     map[string]rpcmesh.TunnelStats
-	modelAliases          map[string]string
-	rpcStatsProvider      func() map[string]rpcmesh.TunnelStats
-	loadCancel            context.CancelFunc
-	loadCancelRequested   bool
-	loadDone              chan struct{}
-	generations           map[uint64]context.CancelFunc
-	generationSequence    uint64
-	download              *Download
-	downloadMeter         *safedownload.TransferMeter
-	cancel                context.CancelFunc
-	downloadDone          chan struct{}
-	httpClient            *http.Client
-	rpcEndpoints          func() []RPCGuest
-	trellisRPCProvider    func() []RPCGuest
-	trellisRPCMode        func(bool) int
-	kittRPCMode           func(context.Context, string, string, string) (string, int, error)
-	kittRPCReset          func()
-	kittRPCProvider       func() []RPCGuest
+	poolCancel              context.CancelFunc
+	mu                      sync.Mutex
+	poolMu                  sync.Mutex
+	modelInventory          local.ModelInventory
+	applyMu                 sync.Mutex
+	residents               map[string]*residentModel
+	closed                  bool
+	samples                 map[string]InferenceSample
+	microbenchAttempts      map[string]time.Time
+	microbenchDrift         int
+	loadFingerprint         string
+	loadedTopology          *inferenceTopology
+	activityWindow          []activityObservation
+	generationPhases        map[uint64]string
+	microbenchNode          string
+	generationTokens        uint64
+	generationBuckets       [8]uint64
+	generationCount         uint64
+	generationErrors        uint64
+	generationSeconds       float64
+	chatMu                  sync.RWMutex
+	admission               chan struct{}
+	generationRequests      int
+	dir, modelDir, binary   string
+	settings                Settings
+	engine                  *local.Managed
+	current                 string
+	nativeSystemInfo        string
+	loading                 bool
+	unloading               bool
+	loadPhase               string
+	loadError               string
+	loadStartedAt           time.Time
+	phaseStartedAt          time.Time
+	loadRPCNodes            []string
+	loadUploadPlan          *inferenceTopology
+	lastLoad                *modelLoadReport
+	loadRPCBaseline         map[string]rpcmesh.TunnelStats
+	loadedRPCSessions       map[string]rpcmesh.TunnelStats
+	modelAliases            map[string]string
+	rpcStatsProvider        func() map[string]rpcmesh.TunnelStats
+	loadCancel              context.CancelFunc
+	loadCancelRequested     bool
+	loadDone                chan struct{}
+	generations             map[uint64]context.CancelFunc
+	generationSequence      uint64
+	download                *Download
+	downloadMeter           *safedownload.TransferMeter
+	cancel                  context.CancelFunc
+	downloadDone            chan struct{}
+	httpClient              *http.Client
+	rpcEndpoints            func() []RPCGuest
+	trellisRPCProvider      func() []RPCGuest
+	kittCalibrationRecorder func(local.KittCalibration, []RPCGuest, protocol.Device)
+	kittRPCPlanned          func(context.Context, string, string, string, uint32, protocol.Device) (string, int, error)
+	trellisRPCMode          func(bool) int
+	kittRPCMode             func(context.Context, string, string, string) (string, int, error)
+	kittRPCReset            func()
+	kittRPCProvider         func() []RPCGuest
 }
 
 func NewManager(dir, modelDir, binary string) (*Manager, error) {
@@ -231,9 +233,10 @@ type RPCGuest struct {
 	BenchmarkIdentity string
 	// RPCDeviceKinds mirrors the worker's native ggml-rpc-server order.
 	// nil means unknown/legacy: never assume whether that Guest exposes CPU.
-	RPCDeviceKinds []string
-	RAMBudgetBytes uint64
-	GPUBudgetBytes uint64
+	RPCDeviceKinds               []string
+	RAMBudgetBytes               uint64
+	GPUBudgetBytes               uint64
+	KittLayerStart, KittLayerEnd int
 }
 
 func (m *Manager) SetRPCProvider(provider func() []RPCGuest) {

@@ -2,7 +2,7 @@
 
 O Host, o painel e os Guests continuam subordinados ao pareamento e à política
 de provisionamento do NodexLM. A integração usa um processo nativo Rust
-separado (KITT Inference 0.2.13, revisão fixada em
+separado (KITT Inference 0.2.14, revisão fixada em
 [internal/kittruntime/runtime.go](../internal/kittruntime/runtime.go)).
 O LLVM/Cargo.lock e a verificação do SHA-256 são usados no build sob demanda;
 não há código RustingStrata vinculado ao processo Go AGPL.
@@ -25,9 +25,10 @@ compartilhe pesos somente com Guests autorizados.
 4. Desative controles exclusivos de llama.cpp (projetor, scheduler tensor RPC,
    cache extra de prompt, draft externo e opções de MoE do GGML).
 
-O Host e o Guest Linux/Windows x64 provisionam o binário por checkout Git
-exato e `cargo build --release --locked`, exigindo Git, Rust e ambiente de
-compilação apropriado já instalados. É possível provisionar antecipadamente:
+O Host e o Guest Linux/Windows x64 tentam primeiro o binário pré-compilado
+com proveniência verificada para o commit fixado. Quando indisponível,
+compilam o checkout Git exato com `cargo build --release --locked`.
+É possível provisionar antecipadamente:
 
 ```sh
 nodexlm runtimes provision --engine kitt-inference
@@ -51,17 +52,19 @@ execução local, com a revisão, alias, backend e contexto conferidos via
   CPU Guests: Qwen2/Qwen3 densos, KV F16, memória medida, sem especulação.
   O pipeline mantém o estágio final no Host. A mesma sessão permite várias
   operações nativas, não executa um modelo independente para cada pergunta.
-- Capacidade seleciona todos os Guests elegíveis; Velocidade prefere GPUs
-  em vez de CPU não medida, usando CPU se for o único tipo elegível. O KITT
-  calcula as faixas nativas por capacidade; ainda não escolhe a topologia
-  automaticamente por desempenho medido. Controle explícito de topologia,
-  cache e benchmark é necessário para afirmar ganho.
-- A transferência inicial é de **todo o GGUF**, por TLS, em paralelo entre
-  Guests, com SHA-256, tamanho, disco e cancelamento conferidos. Cada Guest
-  retém apenas as camadas atribuídas no backend, mas o carregador nativo ainda
-  precisa do arquivo completo em disco. Um carregador parcial verificado
-  permanece necessário; arquivo esparso com pesos ausentes não é aceito.
-  Cache em disco somente por opt-in `--rpc-cache`; revalidação antes de uso.
+- Qwen2/Qwen3 densos: o planejador usa bytes das camadas, orçamento KV,
+  memória e temperatura. Velocidade usa medianas nativas por estágio no
+  checkpoint/backend/contexto exatos e, quando disponíveis, RTT e banda;
+  sem amostras suficientes, minimiza links sem inventar desempenho.
+  A carga nativa verifica as faixas explícitas e a memória física.
+- Guests CPU compatíveis recebem somente os tensores das camadas atribuídas,
+  mais metadados de arquitetura; o digest do estágio, a faixa e a identidade
+  do checkpoint integral constam da política assinada. GPU e arquiteturas
+  ainda não qualificadas mantêm o arquivo completo. Não há arquivo esparso.
+- Transferências TLS retomam um prefixo usando Range e ETag exatos; o arquivo
+  só é publicado após verificação integral do SHA-256. Cache persistente em
+  disco somente com `--rpc-cache` (ou opção Android). Revogação interrompe a
+  transferência; um Guest CPU com escopo não pode pedir o GGUF integral.
 - O painel mostra o progresso pelo nome do dispositivo, bytes escritos e
   pronto/verificado separados. Não inventa contagem de camadas ou percentual
   de execução. Descarregar ou revogar desconecta os relays e cancela a política.
@@ -87,7 +90,7 @@ Mantenha llama.cpp como padrão até que os testes de paridade e a taxa de
 tarefas verificadas/minuto demonstrem melhora no hardware alvo. Um sucesso
 de compilação ou um eco TLS não prova velocidade de GPU ou qualidade de agente.
 
-### Próximos gargalos a medir
+### Critérios de qualificação das otimizações
 
 | Prioridade | Alteração | Critério de aceitação |
 |---|---|---|
@@ -99,4 +102,17 @@ de compilação ou um eco TLS não prova velocidade de GPU ou qualidade de agent
 | P1 | KV CPU paginado/quantizado, atenção SIMD e scratch reutilizável | Medir RSS e drift com contexto longo; não misturar formatos CPU/GPU sem validação. |
 | P1 | Artefatos nativos fixados e verificados para provisionamento rápido | Medir primeira instalação, memória/disco e prontidão; preservar fallback de build por fonte. |
 
-Estas são oportunidades de engenharia, não benchmarks ou ganhos já comprovados.
+As rotas acima foram implementadas para os escopos documentados. Hash individual por tensor, GPU parcial, formatos compactos no fio, resultados sustentados físicos e promoção por benchmark A/B permanecem candidatos; não confunda implementação com ganho comprovado.
+
+### Verified prebuilt runtime
+
+On Linux and Windows x86-64-v3 (verified using CPUID and OS AVX state),
+provisioning first tries the optimized commit-scoped
+KITT release using a GitHub CLI that supports `gh attestation verify`. The
+archive is authenticated against the exact pinned source commit, main branch,
+KITT repository and CI workflow, and the verified archive is unpacked into a
+private installation staging directory. It includes the binary and license
+notices. An older CPU, unavailable release, unavailable verifier, or invalid attestation
+falls back to building the same pinned source with `--locked`; unverified
+downloaded executables are never run. GitHub CLI access may require an existing
+authenticated session. Android continues to package the native pinned worker.

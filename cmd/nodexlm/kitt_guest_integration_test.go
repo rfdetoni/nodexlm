@@ -103,7 +103,11 @@ func TestRealKittCPUStageThroughGuestTLS(t *testing.T) {
 	if _, err = client.Request(ctx, http.MethodPost, "/v1/nodes/heartbeat", profile, &directive); err != nil {
 		t.Fatal(err)
 	}
-	key, count, err := server.SetKittRPC(ctx, model, "f16")
+	t.Setenv("NODEXLM_HOME", home)
+	// Use a synthetic Host memory profile only to exercise the real planner,
+	// native exporter and TLS artifact path; this is not a GPU benchmark.
+	host := protocol.Device{ID: "host", GPUs: []protocol.GPUDevice{{Vendor: "nvidia", VRAMBytes: 8 << 30, FreeVRAMBytes: 8 << 30}}, Runtime: protocol.RuntimeCapability{KittBackend: "cuda"}}
+	key, count, err := server.SetKittRPCPlanned(ctx, model, "f16", "speed", nil, 16, host)
 	if err != nil || count != 1 {
 		t.Fatalf("placement: %d %v", count, err)
 	}
@@ -112,6 +116,14 @@ func TestRealKittCPUStageThroughGuestTLS(t *testing.T) {
 	}
 	if err = verifyHostRuntimePolicy(credential, directive.Runtime); err != nil {
 		t.Fatal(err)
+	}
+	policy := directive.Runtime.Policy
+	st, err := os.Stat(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.KittStageOrigin == "" || policy.KittStageStart != 0 || policy.KittStageEnd != 1 || policy.KittModelSize >= st.Size() {
+		t.Fatalf("expected a single compact signed CPU stage, got %+v", policy)
 	}
 	if directive.Runtime.Policy.KittBackend != "cpu" {
 		t.Fatal("signed CPU selection missing")
@@ -223,6 +235,6 @@ func TestRealKittCPUStageThroughGuestTLS(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("native RESET did not restore deterministic first step")
 	}
-	t.Log(fmt.Sprintf("real CPU native layer via authenticated TLS: %d finite values, reset parity", meta.EmbeddingLength))
+	t.Log(fmt.Sprintf("real scoped CPU native layer via authenticated TLS: %d finite values, reset parity; %d of %d bytes", meta.EmbeddingLength, policy.KittModelSize, st.Size()))
 	server.ResetKittRPC()
 }

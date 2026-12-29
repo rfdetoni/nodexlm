@@ -371,6 +371,19 @@ func serve(args []string) error {
 			return out
 		}
 		manager.SetRPCProvider(func() []dashboard.RPCGuest { return rpcGuests(false) })
+		manager.SetKittRPCPlannedController(func(ctx context.Context, path, kv, strategy string, ctxTokens uint32, host protocol.Device) (string, int, error) {
+			return s.SetKittRPCPlanned(ctx, path, kv, strategy, excludedGuests, ctxTokens, host)
+		})
+		manager.SetKittCalibrationRecorder(func(report local.KittCalibration, guests []dashboard.RPCGuest, host protocol.Device) {
+			endpoints := make(map[string]string, len(guests))
+			for _, guest := range guests {
+				endpoints[guest.Endpoint] = guest.ID
+			}
+			if err := s.RecordKittCalibration(report, endpoints, host); err != nil {
+				slog.Warn("KITT stage calibration not retained", "error", err)
+			}
+		})
+
 		manager.SetKittRPCController(func(ctx context.Context, path, kv, strategy string) (string, int, error) {
 			return s.SetKittRPCExcept(ctx, path, kv, strategy, excludedGuests)
 		}, s.ResetKittRPC, func() []dashboard.RPCGuest {
@@ -385,7 +398,8 @@ func serve(args []string) error {
 					continue
 				}
 				memory := clusterplan.RPCMemory(profile)
-				out = append(out, dashboard.RPCGuest{ID: profile.ID, Name: profile.Name, Endpoint: endpoint, CapacityBytes: clusterplan.Budget(profile), BenchmarkIdentity: hardware.BenchmarkIdentity(profile), RPCDeviceKinds: append([]string(nil), profile.Runtime.RPCDevices...), RAMBudgetBytes: memory.RAM, GPUBudgetBytes: memory.GPU})
+				start, end := s.KittRPCStageRange(profile.ID)
+				out = append(out, dashboard.RPCGuest{ID: profile.ID, Name: profile.Name, Endpoint: endpoint, CapacityBytes: clusterplan.Budget(profile), BenchmarkIdentity: hardware.BenchmarkIdentity(profile), RPCDeviceKinds: append([]string(nil), profile.Runtime.RPCDevices...), RAMBudgetBytes: memory.RAM, GPUBudgetBytes: memory.GPU, KittLayerStart: start, KittLayerEnd: end})
 			}
 			return out
 		})

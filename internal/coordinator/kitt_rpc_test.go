@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -273,5 +274,68 @@ func TestKittAndroidAdmissionRequiresPackagedCandidateAndCompatibleCPU(t *testin
 	mobile.AvailableRAMBytes = 512 << 20
 	if kittCandidateBackend(mobile, true) != "" {
 		t.Fatal("memory pressure ignored")
+	}
+}
+
+func TestKittScopedSignedRangeAndRevocation(t *testing.T) {
+	s, err := New(adminSecret, joinSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.CloseRPC()
+	s.RequireBuild(strings.Repeat("a", 40), "test")
+	token := strings.Repeat("c", 32)
+	s.nodes["cpu"] = &nodeState{credential: sha256.Sum256([]byte(token)), device: protocol.Device{Platform: "linux", Architecture: "amd64", BuildCommit: s.buildCommit, Status: "online", LastSeen: time.Now(), AvailableRAMBytes: 4 << 30, Runtime: protocol.RuntimeCapability{KittRPCDesktopCandidate: true, KittRPCCPUCandidate: true}}}
+	full := []byte("GGUF full original checkpoint")
+	scope := []byte("GGUF layer bytes")
+	open := func(name string, data []byte) *os.File {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	raw := func(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
+	originHasher := kittruntime.NewCheckpointHasher(int64(len(full)))
+	originHasher.Write(full)
+	origin := kittruntime.FinishCheckpointHasher(originHasher)
+	s.kitt = &kittPlacement{file: open("full", full), digest: raw(full), size: int64(len(full)), origin: origin, key: strings.Repeat("e", 64), kv: "f16", nodes: map[string]string{"cpu": "cpu"}, transfer: map[string]*kittTransfer{"cpu": {}}, artifacts: map[string]*kittStageArtifact{"cpu": {file: open("stage", scope), digest: raw(scope), size: int64(len(scope)), start: 2, end: 3}}}
+	s.mu.Lock()
+	policy := s.runtimePolicyLocked("cpu")
+	s.mu.Unlock()
+	if policy == nil || policy.Policy.KittModelSHA256 != raw(scope) || policy.Policy.KittStageOrigin != origin || policy.Policy.KittStageStart != 2 || policy.Policy.KittStageEnd != 3 {
+		t.Fatalf("bad scoped policy: %+v", policy)
+	}
+	request := func(hash, rangeHeader, validator string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/v1/nodes/kitt/model/"+hash, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Nodex-Node", "cpu")
+		r.Header.Set("Range", rangeHeader)
+		r.Header.Set("If-Range", validator)
+		w := httptest.NewRecorder()
+		s.LANHandler().ServeHTTP(w, r)
+		return w
+	}
+	if w := request(raw(full), "", ""); w.Code != http.StatusNotFound {
+		t.Fatal("scoped consumer obtained full GGUF")
+	}
+	if w := request(raw(scope), "bytes=4-", "\""+raw(scope)+"\""); w.Code != 206 || w.Body.String() != string(scope[4:]) || w.Header().Get("Content-Range") != fmt.Sprintf("bytes 4-%d/%d", len(scope)-1, len(scope)) {
+		t.Fatalf("range response %d %s", w.Code, w.Body.String())
+	}
+	for _, r := range []string{"bytes=0-2,4-5", "bytes=-5", "bytes=999-", "bytes=4-2"} {
+		if w := request(raw(scope), r, "\""+raw(scope)+"\""); w.Code != 416 {
+			t.Fatalf("bad range accepted %v: %v", r, w.Code)
+		}
+	}
+	if w := request(raw(scope), "bytes=4-", "\"stale\""); w.Code != 416 {
+		t.Fatal("stale validator accepted")
+	}
+	s.ResetKittRPC()
+	if w := request(raw(scope), "", ""); w.Code != 404 {
+		t.Fatal("revoked scoped artifact accessible")
 	}
 }

@@ -25,6 +25,9 @@ type RuntimePolicy struct {
 	RPCPatch          byte              `json:"rpc_patch"`
 	ArchiveSHA256     map[string]string `json:"archive_sha256"`
 	KittModelSHA256   string            `json:"kitt_model_sha256,omitempty"`
+	KittStageOrigin   string            `json:"kitt_stage_origin,omitempty"`
+	KittStageStart    int               `json:"kitt_stage_start,omitempty"`
+	KittStageEnd      int               `json:"kitt_stage_end,omitempty"`
 	KittModelSize     int64             `json:"kitt_model_size,omitempty"`
 	KittBackend       string            `json:"kitt_backend,omitempty"`
 	KittKV            string            `json:"kitt_kv,omitempty"`

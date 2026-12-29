@@ -62,7 +62,7 @@ command numbering, reply order and one-way graph commands.
 | FALL-05 | Partial | `internal/config/config.go` persists the enrolled URL. CLI accepts an explicit Host/pin and supports DNS-SD where available. Desktop `guest --server` verifies the enrolled pin, credential and current cluster authority before persisting the new address. Automatic discovery-driven migration and mobile UX remain. |
 | SEC-08 | Partial | E2E diagnostic output masks pairing codes and relay warnings omit private socket paths. Security tooling is pinned to govulncheck v1.10.0. Complete signed upstream provenance, credential/URL redaction and audit remaining action refs and dependency sources. |
 | COMP-06 | Partial | `docs/GUIA_ANDROID.md` documents foreground, Doze and OEM behavior and `docs/PRIVATELM_MOBILE_FOLLOWUP.md` records the foreground-only iOS limit. Validate across physical Android versions/ROMs and iOS before extending compatibility claims. |
-| COMP-07 | Validated | `go.mod` sets Go 1.26.11 as the minimum and retains Go 1.27.4 as the preferred CI/build toolchain. Linux Go suites ran with both. |
+| COMP-07 | Validated | `go.mod` sets Go 1.26.12 as the minimum and retains Go 1.27.5 as the preferred CI/build toolchain. Minimum patched version and preferred toolchain address Go security advisories. |
 | PERF-01 | Validated | TLS 1.3 loopback A/B shows one fewer underlying TCP write for compact frames and no write savings on 64 KiB raw frames. `compression.go` only coalesces within the 16 KiB TLS plaintext limit. The 64 KiB wire framing contract is unchanged. |
 | PERF-03 | Validated | `internal/local/stream.go` validates every joined data event and compacts only multiline JSON. `internal/openai/stream.go` emits valid data fields, requires protocol-specific termination and preserves partial tool/error events. Go and native SSE E2E cover the changed paths. The official OpenAI and Agents SDK scripts also passed locally with the pinned native archive and verified GGUF fixtures. |
 | PERF-06 | Validated | `internal/netclient/client_test.go` shows paired TLS 1.3 connection reuse, certificate pinning and redirect rejection. The idle per-origin pool stays at eight. No end-user latency or idle-memory speedup is inferred from this check. |
@@ -115,7 +115,7 @@ command numbering, reply order and one-way graph commands.
 
 - Go `go test -race ./... -timeout 120s`, `go vet ./...`, formatting and
   CGO-disabled cross builds for Linux ARMv7, Darwin amd64 and Windows amd64/arm64.
-  Use `GOTOOLCHAIN=local go test ./... -timeout 120s` with Go 1.26.11 to test
+  Use `GOTOOLCHAIN=local go test ./... -timeout 120s` with Go 1.26.12 to test
   the minimum explicitly.
 - Rust 1.94.0 `cargo test --locked` in `android/rpc-rust`. This exercises the
   Linux host target of the Rust transport crate. Android NDK, Gradle, APK

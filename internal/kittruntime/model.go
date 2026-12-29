@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/netclient"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
@@ -23,7 +24,7 @@ import (
 
 // EnsureModel downloads only the signed digest from the paired Host. It
 // stages into a private temporary file, verifies before publishing, and
-// deletes failed or partial transfers. Stock KITT workers still need full GGUF.
+// retains only private resumable prefixes; final SHA-256 gates publication.
 func EnsureModel(ctx context.Context, client *netclient.Client, home, digest string, size int64) (string, error) {
 	path, _, err := EnsureModelIdentity(ctx, client, home, digest, size)
 	return path, err
@@ -64,34 +65,88 @@ func EnsureModelIdentity(ctx context.Context, client *netclient.Client, home, di
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", "", err
 	}
-	if free, err := safedownload.FreeBytes(root); err == nil && free < uint64(size)+(256<<20) {
+	stage := dest + ".part"
+	var offset int64
+	if st, err := os.Lstat(stage); err == nil {
+		if !st.Mode().IsRegular() || st.Size() > size {
+			return "", "", errors.New("invalid KITT partial checkpoint")
+		}
+		offset = st.Size()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", err
+	}
+	if free, err := safedownload.FreeBytes(root); err == nil && free < uint64(size-offset)+(256<<20) {
 		return "", "", errors.New("not enough disk for verified KITT checkpoint and reserve")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.Base+"/v1/nodes/kitt/model/"+digest, nil)
+	out, err := os.OpenFile(stage, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return "", "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+client.Token)
-	req.Header.Set("X-Nodex-Node", client.NodeID)
-	req.Header.Set("Accept-Encoding", "identity")
-	response, err := client.HTTP.Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength != size || response.Header.Get("ETag") != "\""+digest+"\"" {
-		return "", "", fmt.Errorf("KITT checkpoint response identity mismatch (HTTP %d)", response.StatusCode)
-	}
-	out, err := os.CreateTemp(root, ".model-")
-	if err != nil {
-		return "", "", err
-	}
-	defer os.Remove(out.Name())
 	defer out.Close()
-	hash, native := sha256.New(), newNativeIdentity(size)
-	n, err := io.Copy(io.MultiWriter(out, hash, native), io.LimitReader(response.Body, size+1))
-	if err != nil || n != size || hex.EncodeToString(hash.Sum(nil)) != digest {
-		return "", "", errors.New("checkpoint length or SHA-256 mismatch")
+	raw, native := sha256.New(), newNativeIdentity(size)
+	if n, err := io.Copy(io.MultiWriter(raw, native), io.LimitReader(out, offset)); err != nil || n != offset {
+		return "", "", errors.New("cannot hash partial checkpoint")
+	}
+	// Keep only contiguous bytes from validated TLS responses. Rehash on
+	// restart and never trust a partial prefix until the signed final hash matches.
+	for attempt := 0; offset < size && attempt < 3; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.Base+"/v1/nodes/kitt/model/"+digest, nil)
+		if err != nil {
+			return "", "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+client.Token)
+		req.Header.Set("X-Nodex-Node", client.NodeID)
+		req.Header.Set("Accept-Encoding", "identity")
+		status := http.StatusOK
+		if offset > 0 {
+			status = http.StatusPartialContent
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+			req.Header.Set("If-Range", "\""+digest+"\"")
+		}
+		response, err := client.HTTP.Do(req)
+		if err == nil {
+			encoding := response.Header.Get("Content-Encoding")
+			if response.StatusCode != status || response.ContentLength != size-offset || response.Header.Get("ETag") != "\""+digest+"\"" ||
+				(encoding != "" && encoding != "identity") || (offset > 0 && response.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size)) {
+				response.Body.Close()
+				return "", "", fmt.Errorf("KITT checkpoint response identity mismatch (HTTP %d)", response.StatusCode)
+			}
+			n, copyErr := io.Copy(io.MultiWriter(out, raw, native), io.LimitReader(response.Body, size-offset))
+			response.Body.Close()
+			// MultiWriter can report a short write after writing to disk but
+			// before updating hashes; truncate back to the known hashed prefix.
+			offset += n
+			if err = out.Truncate(offset); err != nil {
+				return "", "", err
+			}
+			if _, err = out.Seek(offset, io.SeekStart); err != nil {
+				return "", "", err
+			}
+			if err = out.Sync(); err != nil {
+				return "", "", err
+			}
+			if copyErr == nil && offset == size {
+				break
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		if attempt < 2 {
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+			}
+		}
+	}
+	if offset != size {
+		return "", "", errors.New("KITT checkpoint transfer incomplete; verified restart will resume")
+	}
+	if hex.EncodeToString(raw.Sum(nil)) != digest {
+		_ = out.Close()
+		_ = os.Remove(stage)
+		return "", "", errors.New("checkpoint SHA-256 mismatch")
 	}
 	if err = out.Sync(); err != nil {
 		return "", "", err
@@ -99,9 +154,10 @@ func EnsureModelIdentity(ctx context.Context, client *netclient.Client, home, di
 	if err = out.Close(); err != nil {
 		return "", "", err
 	}
-	if err = os.Rename(out.Name(), dest); err != nil {
+	if err = os.Rename(stage, dest); err != nil {
 		return "", "", err
 	}
+
 	return dest, finishNativeIdentity(native), nil
 }
 
@@ -118,3 +174,8 @@ func finishNativeIdentity(h hash.Hash) string {
 	h.Write([]byte("no-aux"))
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// NewCheckpointHasher and FinishCheckpointHasher bind a native worker to the
+// original complete GGUF checkpoint even when a signed stage artifact is used.
+func NewCheckpointHasher(size int64) hash.Hash  { return newNativeIdentity(size) }
+func FinishCheckpointHasher(h hash.Hash) string { return finishNativeIdentity(h) }

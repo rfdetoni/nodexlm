@@ -23,10 +23,10 @@ import (
 
 const (
 	Engine   = "kitt-inference"
-	Version  = "0.2.13"
+	Version  = "0.2.14"
 	RPCMajor = 3
 	// SourceCommit pins the reviewed KITT native RPC revision.
-	SourceCommit = "3801ec82566d021f5bd0eae6ddce0fc9b161d99d"
+	SourceCommit = "51fd7f52b5562c69f0164586c83f72ee3e6d3f46"
 	sourceURL    = "https://github.com/rfdetoni/kitt-inference.git"
 )
 
@@ -55,8 +55,8 @@ func checkVersion(ctx context.Context, binary string) error {
 	return nil
 }
 
-// Ensure builds only a locally reviewed source revision with the checked-in
-// Cargo.lock. A signed Host policy cannot substitute a different download URL
+// Ensure prefers the attested prebuilt for the reviewed revision and otherwise
+// builds that exact source with the checked-in Cargo.lock. A signed Host policy cannot substitute a different download URL
 // or command. Previously built artifacts are checked against the local digest.
 func Ensure(ctx context.Context, home string) (string, error) {
 	if !Supported() {
@@ -74,8 +74,11 @@ func Ensure(ctx context.Context, home string) (string, error) {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	binary := filepath.Join(install, name)
-	cached := func() bool {
+	prebuiltInstall := install + "-v3"
+	// Isolate optimized executables from the native source cache. An older
+	// CPU must never run even --version on an optimized cached executable.
+	cached := func(install string) bool {
+		binary := filepath.Join(install, name)
 		want, err := os.ReadFile(filepath.Join(install, "sha256"))
 		if err != nil {
 			return false
@@ -83,7 +86,16 @@ func Ensure(ctx context.Context, home string) (string, error) {
 		actual, err := digestFile(binary)
 		return err == nil && string(want) == actual && checkVersion(ctx, binary) == nil
 	}
-	if cached() {
+	findCached := func() string {
+		if prebuiltCompatible() && cached(prebuiltInstall) {
+			return filepath.Join(prebuiltInstall, name)
+		}
+		if cached(install) {
+			return filepath.Join(install, name)
+		}
+		return ""
+	}
+	if binary := findCached(); binary != "" {
 		return binary, nil
 	}
 	unlock, err := safedownload.LockTransfer(filepath.Join(root, SourceCommit+".lock"))
@@ -91,7 +103,7 @@ func Ensure(ctx context.Context, home string) (string, error) {
 		return "", err
 	}
 	defer unlock()
-	if cached() {
+	if binary := findCached(); binary != "" {
 		return binary, nil
 	}
 
@@ -103,6 +115,34 @@ func Ensure(ctx context.Context, home string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
+	out := filepath.Join(stage, "install")
+	publish := func(target string) error {
+		digest, err := digestFile(filepath.Join(out, name))
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(out, "sha256"), []byte(digest), 0600); err != nil {
+			return err
+		}
+		return os.Rename(out, target)
+	}
+	if err = fetchPrebuilt(ctx, stage, name, out); err == nil {
+		if err = checkVersion(ctx, filepath.Join(out, name)); err == nil {
+			if err = publish(prebuiltInstall); err == nil || cached(prebuiltInstall) {
+				return filepath.Join(prebuiltInstall, name), nil
+			}
+			return "", err
+		}
+	}
+	// Verification failure never executes downloaded bytes. Keep the existing
+	// source fallback available without requiring GitHub CLI credentials.
+	fmt.Fprintf(os.Stderr, "KITT prebuilt unavailable; building pinned source: %v\n", err)
+	if err = os.RemoveAll(out); err != nil {
+		return "", err
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
 	src := filepath.Join(stage, "src")
 	if err = os.Mkdir(src, 0700); err != nil {
 		return "", err
@@ -140,7 +180,6 @@ func Ensure(ctx context.Context, home string) (string, error) {
 	if err = checkVersion(ctx, built); err != nil {
 		return "", err
 	}
-	out := filepath.Join(stage, "install")
 	if err = os.Mkdir(out, 0700); err != nil {
 		return "", err
 	}
@@ -157,18 +196,11 @@ func Ensure(ctx context.Context, home string) (string, error) {
 		}
 	}
 
-	digest, err := digestFile(filepath.Join(out, name))
-	if err != nil {
-		return "", err
-	}
-	if err = os.WriteFile(filepath.Join(out, "sha256"), []byte(digest), 0600); err != nil {
-		return "", err
-	}
-	if err = os.Rename(out, install); err != nil {
-		if cached() {
+	if err = publish(install); err != nil {
+		if binary := findCached(); binary != "" {
 			return binary, nil
 		}
 		return "", err
 	}
-	return binary, nil
+	return filepath.Join(install, name), nil
 }

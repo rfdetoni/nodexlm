@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -15,8 +16,10 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/rfdetoni/nodexlm/internal/config"
 	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/local"
 	"github.com/rfdetoni/nodexlm/internal/protocol"
@@ -26,13 +29,18 @@ import (
 // kittPlacement is scoped to one explicit distributed model load. The selected
 // file descriptor is held until unload; credentials never enter persisted state.
 type kittPlacement struct {
-	file     *os.File
-	digest   string
-	size     int64
-	key      string
-	kv       string
-	nodes    map[string]string
-	transfer map[string]*kittTransfer
+	file        *os.File
+	digest      string
+	size        int64
+	key         string
+	kv          string
+	nodes       map[string]string
+	artifacts   map[string]*kittStageArtifact
+	artifactDir string
+	origin      string
+	ranges      map[string][2]int
+	ctxTokens   uint32
+	transfer    map[string]*kittTransfer
 }
 
 // Match policy to platform and measured resources, never infer mobile GPU
@@ -100,7 +108,7 @@ func (s *Server) kittRuntimeMatchesLocked(id string, c protocol.RuntimeCapabilit
 	}
 	return s.kitt != nil && c.Engine == kittruntime.Engine && c.Version == kittruntime.Version &&
 		c.RPCSourceCommit == kittruntime.SourceCommit && c.MatchesRPCWire([3]byte{kittruntime.RPCMajor, 0, 0}) &&
-		c.KittModelSHA256 == s.kitt.digest && c.KittBackend == backend && slices.Equal(c.RPCDevices, []string{kind})
+		c.KittModelSHA256 == s.kitt.artifact(id).digest && c.KittBackend == backend && slices.Equal(c.RPCDevices, []string{kind})
 }
 
 // SetKittRPC starts a signed provisioning policy only for a verified local
@@ -111,6 +119,10 @@ func (s *Server) SetKittRPC(ctx context.Context, path, kv string) (string, int, 
 }
 
 func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string, excluded map[string]struct{}) (string, int, error) {
+	return s.SetKittRPCPlanned(ctx, path, kv, strategy, excluded, 0, protocol.Device{})
+}
+
+func (s *Server) SetKittRPCPlanned(ctx context.Context, path, kv, strategy string, excluded map[string]struct{}, ctxTokens uint32, host protocol.Device) (string, int, error) {
 	if !protocol.ValidBuildCommit(kittruntime.SourceCommit) {
 		return "", 0, errors.New("KITT runtime revision not pinned")
 	}
@@ -142,6 +154,8 @@ func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string
 		return "", 0, err
 	}
 	hash := sha256.New()
+	native := kittruntime.NewCheckpointHasher(st.Size())
+	checkpointHash := io.MultiWriter(hash, native)
 	buf := make([]byte, 1<<20)
 	for {
 		if err = ctx.Err(); err != nil {
@@ -149,7 +163,7 @@ func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string
 		}
 		n, e := f.Read(buf)
 		if n > 0 {
-			_, _ = hash.Write(buf[:n])
+			_, _ = checkpointHash.Write(buf[:n])
 		}
 		if e == io.EOF {
 			break
@@ -166,9 +180,10 @@ func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string
 	if _, err = rand.Read(secret[:]); err != nil {
 		return "", 0, err
 	}
-	p := &kittPlacement{file: f, digest: hex.EncodeToString(hash.Sum(nil)), size: st.Size(), key: hex.EncodeToString(secret[:]), kv: kv, nodes: map[string]string{}, transfer: map[string]*kittTransfer{}}
+	p := &kittPlacement{ctxTokens: ctxTokens, origin: kittruntime.FinishCheckpointHasher(native), file: f, digest: hex.EncodeToString(hash.Sum(nil)), size: st.Size(), key: hex.EncodeToString(secret[:]), kv: kv, nodes: map[string]string{}, transfer: map[string]*kittTransfer{}}
 	meta, inspectErr := local.InspectGGUF(path)
-	cpuAllowed := inspectErr == nil && (meta.Architecture == "qwen2" || meta.Architecture == "qwen3") && kv == "f16"
+	exactPlan := ctxTokens > 0 && ctxTokens <= 131072 && inspectErr == nil && (meta.Architecture == "qwen2" || meta.Architecture == "qwen3") && !meta.IsMoE
+	cpuAllowed := inspectErr == nil && (meta.Architecture == "qwen2" || meta.Architecture == "qwen3") && !meta.IsMoE && kv == "f16" && ctxTokens <= 131072
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -188,7 +203,7 @@ func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string
 	// A CPU Guest has no measured KITT stage throughput yet. Speed mode
 	// prioritizes an available accelerator; capacity mode uses all candidates.
 	// If CPU is the only compatible Guest, explicit distribution can still use it.
-	if strategy != "capacity" {
+	if !exactPlan && strategy != "capacity" {
 		haveGPU := false
 		for _, b := range p.nodes {
 			if b != "cpu" {
@@ -205,7 +220,7 @@ func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string
 			}
 		}
 	}
-	if inspectErr == nil && meta.BlockCount > 1 && len(p.nodes) > int(meta.BlockCount)-1 {
+	if !exactPlan && inspectErr == nil && meta.BlockCount > 1 && len(p.nodes) > int(meta.BlockCount)-1 {
 		ids := make([]string, 0, len(p.nodes))
 		for id := range p.nodes {
 			ids = append(ids, id)
@@ -240,6 +255,34 @@ func (s *Server) SetKittRPCExcept(ctx context.Context, path, kv, strategy string
 	if len(p.nodes) == 0 {
 		return "", 0, errors.New("no compatible KITT Guests online")
 	}
+	if exactPlan && meta.BlockCount > 1 {
+		if err := s.planKittStagesLocked(p, meta, ctxTokens, strategy, host); err != nil {
+			return "", 0, err
+		}
+		if len(p.ranges) > 0 && cpuAllowed {
+			// No policy is visible while native exports or provisioning run.
+			s.mu.Unlock()
+			err = p.prepareStageArtifacts(ctx, config.DefaultDir(), path, p.ranges)
+			s.mu.Lock()
+			if err != nil {
+				return "", 0, err
+			}
+			defer func() {
+				if !kept {
+					p.closeArtifacts()
+				}
+			}()
+			latest, e := os.Stat(path)
+			if e != nil || !os.SameFile(st, latest) || latest.Size() != st.Size() || !latest.ModTime().Equal(st.ModTime()) || ctx.Err() != nil || s.buildCommit == "" || s.draining || s.fenced || s.kitt != nil || s.trellisRPC {
+				return "", 0, errors.New("KITT placement changed during stage export")
+			}
+			for id := range p.nodes {
+				if !s.kittEligibleLocked(s.nodes[id]) {
+					return "", 0, errors.New("KITT Guest changed during stage export")
+				}
+			}
+		}
+	}
 	for id := range p.nodes {
 		s.rpcHub.Remove(id)
 		s.kittHub.Remove(id)
@@ -259,6 +302,7 @@ func (s *Server) resetKittLocked() {
 		s.kittHub.Remove(id)
 	}
 	_ = p.file.Close()
+	p.closeArtifacts()
 }
 
 func (s *Server) ResetKittRPC() { s.mu.Lock(); defer s.mu.Unlock(); s.resetKittLocked() }
@@ -309,7 +353,7 @@ func (s *Server) KittProvisionSnapshot() map[string]KittProvisionStatus {
 			continue
 		}
 		verified := s.kittSelectedLocked(id) && s.kittRuntimeMatchesLocked(id, n.device.Runtime)
-		out[id] = KittProvisionStatus{Name: n.device.Name, Backend: s.kitt.nodes[id], SentBytes: t.sent, TotalBytes: s.kitt.size, Transferring: t.active, Verified: verified, Ready: verified && ready[id] != ""}
+		out[id] = KittProvisionStatus{Name: n.device.Name, Backend: s.kitt.nodes[id], SentBytes: t.sent, TotalBytes: s.kitt.artifact(id).size, Transferring: t.active, Verified: verified, Ready: verified && ready[id] != ""}
 	}
 	return out
 }
@@ -371,30 +415,70 @@ func (s *Server) nodeKittModel(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	p := s.kitt
 	n := s.nodes[id]
-	if n == nil || !auth(r, n.credential) || !s.kittSelectedLocked(id) || p.digest != r.PathValue("sha256") {
+	if n == nil || !auth(r, n.credential) || !s.kittSelectedLocked(id) || p.artifact(id).digest != r.PathValue("sha256") {
 		s.mu.Unlock()
 		fail(w, http.StatusNotFound, "KITT checkpoint not assigned")
 		return
 	}
-	// Model transfers are intentionally whole-file until scoped loader support
-	// can verify every assigned tensor. Do not claim a partial model is usable.
+	// Accept a single authenticated range bound to the signed content digest.
+	// A resumed byte count is not a claim that the Guest has verified it.
+	artifact := p.artifact(id)
+	start, end, status, err := kittByteRange(r, artifact.digest, artifact.size)
+	if err != nil {
+		s.mu.Unlock()
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", artifact.size))
+		fail(w, http.StatusRequestedRangeNotSatisfiable, "invalid KITT checkpoint range")
+		return
+	}
 	t := p.transfer[id]
 	if t == nil || t.active {
 		s.mu.Unlock()
 		fail(w, http.StatusConflict, "checkpoint transfer already active")
 		return
 	}
-	t.active, t.sent = true, 0
+	t.active, t.sent = true, start
 	defer func() { s.mu.Lock(); t.active = false; s.mu.Unlock() }()
-	reader := &kittModelReader{s: s, id: id, placement: p, r: io.NewSectionReader(p.file, 0, p.size), ctx: r.Context()}
+	reader := &kittModelReader{s: s, id: id, placement: p, r: io.NewSectionReader(artifact.file, start, end-start), ctx: r.Context()}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("ETag", "\""+p.digest+"\"")
-	w.Header().Set("Content-Length", strconv.FormatInt(p.size, 10))
-	w.WriteHeader(http.StatusOK)
+	w.Header().Set("ETag", "\""+artifact.digest+"\"")
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Length", strconv.FormatInt(end-start, 10))
+	if status == http.StatusPartialContent {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, artifact.size))
+	}
+	w.WriteHeader(status)
 	_, _ = io.CopyBuffer(&kittProgressWriter{w: w, s: s, p: p, t: t}, reader, make([]byte, 1<<20))
+
+}
+
+// kittByteRange rejects suffix/multipart ranges and stale validators rather
+// than returning a full file that might be appended to an incompatible prefix.
+func kittByteRange(r *http.Request, digest string, size int64) (int64, int64, int, error) {
+	raw := r.Header.Get("Range")
+	if raw == "" {
+		return 0, size, http.StatusOK, nil
+	}
+	bad := errors.New("invalid range")
+	if r.Header.Get("If-Range") != "\""+digest+"\"" || !strings.HasPrefix(raw, "bytes=") {
+		return 0, 0, 0, bad
+	}
+	a, b, ok := strings.Cut(strings.TrimPrefix(raw, "bytes="), "-")
+	start, err := strconv.ParseInt(a, 10, 64)
+	if !ok || err != nil || a != strconv.FormatInt(start, 10) || start < 0 || start >= size {
+		return 0, 0, 0, bad
+	}
+	end := size
+	if b != "" {
+		last, err := strconv.ParseInt(b, 10, 64)
+		if err != nil || b != strconv.FormatInt(last, 10) || last < start || last >= size {
+			return 0, 0, 0, bad
+		}
+		end = last + 1
+	}
+	return start, end, http.StatusPartialContent, nil
 }
 
 // One node may change engines, so remove both independent relay namespaces on

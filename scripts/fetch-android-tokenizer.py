@@ -17,9 +17,18 @@ import tempfile
 import urllib.request
 
 UPSTREAM = "https://publish.djl.ai/tokenizers/0.21.0/jnilib/0.40.0/android"
+# DJL's official CDN replaced the files behind its versioned URL on 2026-12-04.
+# Pin the actual object revisions as well, so future rebuilds cannot silently
+# change the artifact. Both independently retrieved object versions matched
+# the current CDN bytes, ELF architecture and JNI symbols; arm64 LOAD
+# segments have 16 KiB alignment. No upstream signed checksum is published.
 HASHES = {
-    "armeabi-v7a": "e7513baa8cbb77ea3c2bde284a28167d1a72643cbf705329ac863ea8f09e34b1",
-    "arm64-v8a": "45f386891cee7544ab4e3b27c640878018c4441cf43ef165451b41d280ea4502",
+    "armeabi-v7a": "93ef7bd1aaa93604d3fb38219d8ab15cd1da5c191ded2647020270db64bbea75",
+    "arm64-v8a": "29bb4ada4a41709c42a7923cbd93096e7930763ed05bda0f3fe4cafecee4134e",
+}
+OBJECT_VERSIONS = {
+    "armeabi-v7a": "00DzvvByY7FcR_xuVIRftIimSsCY5AqP",
+    "arm64-v8a": "w5kB2vbI9TQZVIJFTqx.VTMqq5GQNLkq",
 }
 MAX_BYTES = 64 * 1024 * 1024
 
@@ -43,9 +52,12 @@ def install(root: pathlib.Path, arch: str, expected: str) -> None:
     os.close(fd)
     staged = pathlib.Path(temp)
     try:
-        url = f"{UPSTREAM}/{arch}/libdjl_tokenizer.so"
+        version = OBJECT_VERSIONS[arch]
+        url = f"{UPSTREAM}/{arch}/libdjl_tokenizer.so?versionId={version}"
         request = urllib.request.Request(url, headers={"User-Agent": "NodexLM-Android/1"})
         with urllib.request.urlopen(request, timeout=50) as source, staged.open("wb") as output:
+            if source.headers.get("x-amz-version-id") != version:
+                raise ValueError(f"Unexpected upstream DJL object version for {arch}")
             length = 0
             while True:
                 chunk = source.read(256 * 1024)

@@ -106,7 +106,11 @@ func (m *Managed) kittLaunch(port, nctx, threads int, gpu string, meta GGUFInfo)
 	}
 	if gpu == "0" || backend == "" || backend == "auto" || backend == "cpu" {
 		if kv != "f16" {
-			return backendLaunchSpec{}, errors.New("KITT CPU quantized KV is model-specific; use F16")
+			if kv != "q8" || meta.IsMoE || (meta.Architecture != "qwen2" && meta.Architecture != "qwen3") {
+				return backendLaunchSpec{}, errors.New("KITT CPU quantized KV requires dense Qwen2/Qwen3 Q8")
+			}
+			args = append(args, "--cpu-kv", "q8")
+			kv = "f16" // Native generic --kv controls GPU format only.
 		}
 	}
 	args = append(args, "--kv", kv)
@@ -120,6 +124,24 @@ func (m *Managed) kittLaunch(port, nctx, threads int, gpu string, meta GGUFInfo)
 			}
 		}
 		args = append(args, "--rpc", strings.Join(m.RPCServers, ","), "--mtp", "0", "--spec-type", "none")
+		if m.KittSplit != "" {
+			parts := strings.Split(m.KittSplit, ",")
+			if len(parts) != len(m.RPCServers)+1 {
+				return backendLaunchSpec{}, errors.New("KITT split must contain one range per Guest and Host")
+			}
+			var sum int
+			for _, part := range parts {
+				n, e := strconv.Atoi(part)
+				if e != nil || n <= 0 || n > int(meta.BlockCount) {
+					return backendLaunchSpec{}, errors.New("invalid KITT split range")
+				}
+				sum += n
+			}
+			if sum != int(meta.BlockCount) {
+				return backendLaunchSpec{}, errors.New("KITT split does not cover model")
+			}
+			args = append(args, "--split", m.KittSplit)
+		}
 		env = append(env, "STRATA_RPC_KEY="+m.KittRPCKey)
 	}
 	return backendLaunchSpec{Binary: binary, Args: args, Env: env, APIKey: key, ReadyPath: "/props", Timeout: 15 * time.Minute}, nil
@@ -136,7 +158,7 @@ func stripKittUnsafeEnv(env []string) []string {
 	out := env[:0]
 	for _, v := range env {
 		name, _, _ := strings.Cut(v, "=")
-		if name == "KITT_INFERENCE_MCP" || name == "KITT_INFERENCE_ALLOWED_HOSTS" {
+		if name == "KITT_INFERENCE_MCP" || name == "KITT_INFERENCE_ALLOWED_HOSTS" || name == "KITT_RPC_CALIBRATION_REPORT" {
 			continue
 		}
 		out = append(out, v)

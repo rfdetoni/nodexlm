@@ -21,11 +21,13 @@ import kotlin.concurrent.thread
 /** Values originate exclusively from the verified signed Host payload. */
 internal class KittPlacement(
     val digest: String, val size: Long, val kv: String, val key: String,
-    val backend: String, val llamaNumerics: Boolean
+    val backend: String, val llamaNumerics: Boolean,
+    val stageOrigin: String = "", val stageStart: Int = 0, val stageEnd: Int = 0
 ) {
     fun same(other: KittPlacement?): Boolean =
         other != null && digest == other.digest && size == other.size && kv == other.kv &&
-            key == other.key && backend == other.backend && llamaNumerics == other.llamaNumerics
+            key == other.key && backend == other.backend && llamaNumerics == other.llamaNumerics &&
+            stageOrigin == other.stageOrigin && stageStart == other.stageStart && stageEnd == other.stageEnd
 
     companion object {
         fun parse(policy: JSONObject): KittPlacement {
@@ -39,7 +41,22 @@ internal class KittPlacement(
             require(hash.matches(digest) && hash.matches(key) && size in 8L..(150L shl 30))
             require(backend in setOf("cpu", "vulkan") && kv in setOf("f16", "q8", "q4"))
             require(backend != "cpu" || kv == "f16") { "KITT CPU stage requires F16 KV" }
-            return KittPlacement(digest, size, kv, key, backend, policy.optBoolean("kitt_llama_numerics"))
+            val origin = if (policy.has("kitt_stage_origin")) policy.get("kitt_stage_origin") as? String
+                ?: error("Invalid signed KITT stage origin") else ""
+            fun strictRange(name: String): Int {
+                val value = if (policy.has(name)) policy.get(name) else 0
+                return when (value) {
+                    is Int -> value
+                    is Long -> Math.toIntExact(value)
+                    else -> error("Invalid signed KITT stage range")
+                }
+            }
+            val start = strictRange("kitt_stage_start")
+            val end = strictRange("kitt_stage_end")
+            val llamaNumerics = policy.optBoolean("kitt_llama_numerics")
+            require((origin.isEmpty() && start == 0 && end == 0) ||
+                (backend == "cpu" && !llamaNumerics && hash.matches(origin) && start >= 0 && end > start && end < 512)) { "Invalid signed KITT stage" }
+            return KittPlacement(digest, size, kv, key, backend, llamaNumerics, origin, start, end)
         }
     }
 }
@@ -144,61 +161,78 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
             check(output.length() == placement.size && raw == placement.digest) {
                 "KITT checkpoint cache integrity mismatch"
             }
-            nativeIdentity = native
+            nativeIdentity = placement.stageOrigin.ifEmpty { native }
             return output
         }
-        check(directory.usableSpace >= placement.size + (256L shl 20)) { "Insufficient disk space for KITT checkpoint" }
         val stage = File(directory, placement.digest + ".part")
-        val conn = URL(endpoint.trimEnd('/') + "/v1/nodes/kitt/model/" + placement.digest).openConnection() as HttpsURLConnection
-        synchronized(this) { check(!closed); activeConnection = conn }
-        try {
-            PinnedHostTls.configure(conn, cert)
-            conn.requestMethod = "GET"
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 7_000
-            conn.readTimeout = 20_000
-            conn.setRequestProperty("Authorization", "Bearer $token")
-            conn.setRequestProperty("X-Nodex-Node", node)
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            check(conn.responseCode == 200 && conn.contentLengthLong == placement.size &&
-                conn.getHeaderField("ETag") == "\"${placement.digest}\"" &&
-                conn.contentType == "application/octet-stream") { "Invalid authenticated KITT model response" }
-            var count = 0L
-            val sha = MessageDigest.getInstance("SHA-256")
-            val native = nativeHasher(placement.size)
-            FileOutputStream(stage, false).use { outputStream ->
-                conn.inputStream.use { input ->
-                    val buffer = ByteArray(128 * 1024)
-                    while (true) {
-                        check(!closed && !cancelled()) { "KITT provisioning cancelled" }
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        count += n
-                        check(count <= placement.size) { "Oversized KITT model response" }
-                        outputStream.write(buffer, 0, n)
-                        sha.update(buffer, 0, n)
-                        native.update(buffer, 0, n)
-                    }
+        check(!stage.exists() || stage.isFile && stage.length() <= placement.size) { "Invalid KITT partial checkpoint" }
+        var count = if (stage.exists()) stage.length() else 0L
+        check(directory.usableSpace >= placement.size - count + (256L shl 20)) { "Insufficient disk space for KITT checkpoint" }
+        // Resume only under the signed digest. Final verification rehashes the
+        // entire file; interrupted bytes never become a runnable checkpoint.
+        repeat(3) { attempt ->
+            if (count == placement.size) return@repeat
+            check(!closed && !cancelled()) { "KITT provisioning cancelled" }
+            val conn = URL(endpoint.trimEnd('/') + "/v1/nodes/kitt/model/" + placement.digest).openConnection() as HttpsURLConnection
+            synchronized(this) { check(!closed); activeConnection = conn }
+            try {
+                PinnedHostTls.configure(conn, cert)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 7_000
+                conn.readTimeout = 20_000
+                conn.setRequestProperty("Authorization", "Bearer $token")
+                conn.setRequestProperty("X-Nodex-Node", node)
+                conn.setRequestProperty("Accept-Encoding", "identity")
+                if (count > 0) {
+                    conn.setRequestProperty("Range", "bytes=$count-")
+                    conn.setRequestProperty("If-Range", "\"${placement.digest}\"")
                 }
-                outputStream.fd.sync()
+                val status = if (count == 0L) 200 else 206
+                val contentEncoding = conn.getHeaderField("Content-Encoding")
+                check(conn.responseCode == status && conn.contentLengthLong == placement.size - count &&
+                    conn.getHeaderField("ETag") == "\"${placement.digest}\"" &&
+                    conn.contentType == "application/octet-stream" && (contentEncoding == null || contentEncoding == "identity") &&
+                    (count == 0L || conn.getHeaderField("Content-Range") == "bytes $count-${placement.size-1}/${placement.size}")) {
+                    "Invalid authenticated KITT model response"
+                }
+                FileOutputStream(stage, count > 0).use { outputStream ->
+                    conn.inputStream.use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (count < placement.size) {
+                            check(!closed && !cancelled()) { "KITT provisioning cancelled" }
+                            val n = input.read(buffer, 0, minOf(buffer.size.toLong(), placement.size - count).toInt())
+                            if (n < 0) break
+                            outputStream.write(buffer, 0, n)
+                            count += n
+                        }
+                    }
+                    outputStream.fd.sync()
+                }
+            } catch (e: java.io.IOException) {
+                if (closed || cancelled() || attempt == 2) throw e
+                count = stage.length()
+                check(count <= placement.size)
+                Thread.sleep((attempt+1)*200L)
+            } finally {
+                conn.disconnect()
+                synchronized(this) { if (activeConnection === conn) activeConnection = null }
             }
-            check(!closed && !cancelled() && count == placement.size &&
-                sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == placement.digest) {
-                "KITT checkpoint SHA-256 mismatch"
-            }
-            stage.inputStream().use {
-                val magic = ByteArray(4)
-                DataInputStream(it).readFully(magic)
-                check(String(magic, Charsets.US_ASCII) == "GGUF") { "KITT checkpoint is not GGUF" }
-            }
-            nativeIdentity = finishNative(native)
-            check(stage.renameTo(output)) { "Cannot publish verified KITT checkpoint" }
-            return output
-        } finally {
-            conn.disconnect()
-            synchronized(this) { if (activeConnection === conn) activeConnection = null }
-            stage.delete()
         }
+        check(!closed && !cancelled() && count == placement.size && stage.length() == placement.size) { "KITT checkpoint transfer interrupted" }
+        val (raw, native) = digests(stage, cancelled)
+        if (raw != placement.digest) {
+            stage.delete()
+            error("KITT checkpoint SHA-256 mismatch")
+        }
+        stage.inputStream().use {
+            val magic = ByteArray(4)
+            DataInputStream(it).readFully(magic)
+            check(String(magic, Charsets.US_ASCII) == "GGUF") { "KITT checkpoint is not GGUF" }
+        }
+        nativeIdentity = placement.stageOrigin.ifEmpty { native }
+        check(stage.renameTo(output)) { "Cannot publish verified KITT checkpoint" }
+        return output
     }
 
     fun start(endpoint: String, node: String, token: String, cert: ByteArray, mode: String, threads: Int,
@@ -226,6 +260,8 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
             // Unified memory: hold the same physical reserve on GPU allocs.
             args.addAll(listOf("--vram-margin", maxOf(reserveMiB, availableMiB - ramCap).toString()))
         }
+        if (placement.stageEnd > 0) args.addAll(listOf("--layer-range", "${placement.stageStart}:${placement.stageEnd}",
+            "--stage-sha256", placement.digest, "--stage-origin", placement.stageOrigin))
         if (placement.llamaNumerics) args.add("--llama-numerics")
         synchronized(this) {
             check(!closed && !cancelled())

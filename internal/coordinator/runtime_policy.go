@@ -36,7 +36,11 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		p.Engine, p.SourceCommit, p.Release = kittruntime.Engine, kittruntime.SourceCommit, kittruntime.Version
 		p.RPCMajor, p.RPCMinor, p.RPCPatch = kittruntime.RPCMajor, 0, 0
 		p.ArchiveSHA256 = nil
-		p.KittModelSHA256, p.KittModelSize = s.kitt.digest, s.kitt.size
+		a := s.kitt.artifact(id)
+		p.KittModelSHA256, p.KittModelSize = a.digest, a.size
+		if a.end > 0 {
+			p.KittStageOrigin, p.KittStageStart, p.KittStageEnd = s.kitt.origin, a.start, a.end
+		}
 		p.KittKV, p.KittRPCKey, p.KittBackend = s.kitt.kv, s.kitt.key, s.kitt.nodes[id]
 	} else if n := s.nodes[id]; s.trellisRPC && n != nil && trellisEligible(n.device) {
 		p.Engine = "trellis"

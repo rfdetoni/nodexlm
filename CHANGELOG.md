@@ -2,6 +2,14 @@
 
 O projeto está em fase alpha. Este registro descreve alterações do código, não uma certificação de execução em dispositivos físicos. As releases `nodexlm-edge` e `android-debug` são experimentais.
 
+## KITT Inference 0.2.14 — desempenho e provisionamento
+
+- Estágios CPU densos com GGUF parcial autenticado, transferência retomável e cache por digest; GPU mantém GGUF completo.
+- Planejamento por memória/KV e calibração nativa de estágios, pipeline de prefill e buffers RPC reutilizáveis.
+- ARM64 NEON e cache CPU por páginas com reuso de prefixo; quantização Q8 CPU opcional em Qwen2/Qwen3 densos.
+- Provisionamento por artefato pré-compilado com proveniência verificada e fallback de fonte exata; Go 1.27.5/x/net 0.64.0 e DJL público versionado.
+- Validação física Android/GPU e promoção de desempenho ainda pendentes.
+
 ## KITT Inference 0.2.13 — integração experimental
 
 - Motor Rust separado, revisão fixada, build Cargo.lock, API autenticada em loopback, readiness com modelo/backend/contexto/revisão reais.

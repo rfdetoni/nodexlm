@@ -98,3 +98,14 @@ func TestKittAutoContextUsesNativePlanner(t *testing.T) {
 		t.Fatal("unqualified distributed auto context accepted")
 	}
 }
+
+func TestKittDenseCPUQ8CacheLaunch(t *testing.T) {
+	m := Managed{Backend: BackendKitt, ModelPath: "/model/demo.gguf", KittComputeBackend: "cpu", KVCacheType: "q8_0"}
+	spec, err := m.kittLaunch(8080, 2048, 4, "0", GGUFInfo{Architecture: "qwen2"})
+	if err != nil || !strings.Contains(strings.Join(spec.Args, " "), "--cpu-kv q8 --kv f16") {
+		t.Fatalf("dense CPU Q8 not selected: %v %v", spec.Args, err)
+	}
+	if _, err = m.kittLaunch(8080, 2048, 4, "0", GGUFInfo{Architecture: "qwen3moe", IsMoE: true}); err == nil {
+		t.Fatal("unqualified CPU Q8 accepted")
+	}
+}

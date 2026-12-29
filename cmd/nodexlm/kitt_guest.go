@@ -39,6 +39,11 @@ func validateKittPolicy(p protocol.RuntimePolicy) error {
 	if p.KittBackend != "cpu" && p.KittBackend != "cuda" && p.KittBackend != "vulkan" && p.KittBackend != "hip" {
 		return errors.New("unsupported KITT signed backend")
 	}
+	if p.KittStageEnd != 0 || p.KittStageStart != 0 || p.KittStageOrigin != "" {
+		if p.KittBackend != "cpu" || !protocol.IsSHA256Hex(p.KittStageOrigin) || p.KittStageStart < 0 || p.KittStageEnd <= p.KittStageStart || p.KittStageEnd >= 512 || p.KittLlamaNumerics {
+			return errors.New("invalid signed KITT stage scope")
+		}
+	}
 	if p.KittBackend == "cpu" && p.KittKV != "f16" {
 		return errors.New("KITT CPU worker requires F16 KV")
 	}
@@ -51,7 +56,7 @@ func validateKittPolicy(p protocol.RuntimePolicy) error {
 }
 
 func sameKittSelection(a, b protocol.RuntimePolicy) bool {
-	return a.Engine == b.Engine && a.SourceCommit == b.SourceCommit && a.Release == b.Release && a.KittBackend == b.KittBackend && a.KittModelSHA256 == b.KittModelSHA256 && a.KittModelSize == b.KittModelSize && a.KittKV == b.KittKV && a.KittLlamaNumerics == b.KittLlamaNumerics && a.KittRPCKey == b.KittRPCKey
+	return a.Engine == b.Engine && a.SourceCommit == b.SourceCommit && a.Release == b.Release && a.KittBackend == b.KittBackend && a.KittModelSHA256 == b.KittModelSHA256 && a.KittModelSize == b.KittModelSize && a.KittStageOrigin == b.KittStageOrigin && a.KittStageStart == b.KittStageStart && a.KittStageEnd == b.KittStageEnd && a.KittKV == b.KittKV && a.KittLlamaNumerics == b.KittLlamaNumerics && a.KittRPCKey == b.KittRPCKey
 }
 
 // Native stage backend must match the signed selection. Refuse unsupported
@@ -216,6 +221,10 @@ func runKittGuest(ctx context.Context, cli *netclient.Client, credential protoco
 		addr := listener.Addr().String()
 		_ = listener.Close()
 		workerArgs := []string{"rpc-worker", "--model", model, "--addr", addr, "--backend", selected, "--kv", policy.KittKV, "--threads", strconv.Itoa(threads), "--mtp", "0", "--spec-type", "none"}
+		if policy.KittStageEnd > 0 {
+			workerArgs = append(workerArgs, "--layer-range", fmt.Sprintf("%d:%d", policy.KittStageStart, policy.KittStageEnd), "--stage-sha256", policy.KittModelSHA256, "--stage-origin", policy.KittStageOrigin)
+			nativeIdentity = policy.KittStageOrigin
+		}
 		if selected == "cpu" {
 			workerArgs = append(workerArgs, "--ram-margin", "512")
 		} else {

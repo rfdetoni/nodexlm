@@ -5,7 +5,7 @@
 | Motor | Status | Distribuição entre Hosts/Guests | Hardware |
 |---|---|---|---|
 | llama.cpp | Padrão e mantido | RPC autenticado pelo NodexLM | Linux, Windows, macOS, Android conforme backend |
-| KITT Inference | Experimental, revisão 0.2.13 fixada | RPC próprio por camadas, túnel TLS; não é GGML | Host Linux/Windows x64; Guests desktop e candidatos Android ARM64 |
+| KITT Inference | Experimental, revisão 0.2.14 fixada | RPC próprio por camadas, túnel TLS; não é GGML | Host Linux/Windows x64; Guests desktop e candidatos Android ARM64 |
 | mistral.rs | **Experimental, somente Host** | **Não** usa o RPC GGML/NodexLM | Conforme binário mistral.rs instalado no Host |
 | Llamafile, KoboldCpp, ik_llama.cpp | Gerenciados sob demanda conforme plataforma | Somente Host no painel | CPU |
 | Ollama | Experimental, conforme plataforma | Somente Host no painel | CPU no caminho gerenciado |

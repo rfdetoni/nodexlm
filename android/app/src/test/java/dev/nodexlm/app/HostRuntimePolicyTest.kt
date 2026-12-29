@@ -27,6 +27,29 @@ class HostRuntimePolicyTest {
         assertTrue(runCatching { KittPlacement.parse(policy) }.isFailure)
     }
 
+    @Test fun scopedKittSelectionBindsExactRangeAndOriginalIdentity() {
+        val policy = JSONObject().put("engine", "kitt-inference")
+            .put("kitt_model_sha256", "a".repeat(64)).put("kitt_model_size", 100)
+            .put("kitt_kv", "f16").put("kitt_rpc_key", "b".repeat(64)).put("kitt_backend", "cpu")
+            .put("kitt_stage_origin", "d".repeat(64)).put("kitt_stage_start", 1).put("kitt_stage_end", 2)
+        val selection = KittPlacement.parse(policy)
+        assertEquals(1, selection.stageStart)
+        assertEquals(2, selection.stageEnd)
+        assertEquals("d".repeat(64), selection.stageOrigin)
+        assertTrue(selection.same(KittPlacement.parse(policy)))
+        for ((name, wrong) in listOf("kitt_stage_start" to -1, "kitt_stage_start" to "1",
+            "kitt_stage_end" to 1, "kitt_stage_end" to 2.5, "kitt_stage_end" to 512,
+            "kitt_stage_origin" to "", "kitt_stage_origin" to "not-a-hash",
+            "kitt_backend" to "vulkan", "kitt_llama_numerics" to true)) {
+            val invalid = JSONObject(policy.toString()).put(name, wrong)
+            assertTrue("Accepted bad scope: $name", runCatching { KittPlacement.parse(invalid) }.isFailure)
+        }
+        policy.put("kitt_stage_end", 3)
+        assertTrue(!selection.same(KittPlacement.parse(policy)))
+        policy.put("kitt_stage_end", 2).put("kitt_stage_origin", "c".repeat(64))
+        assertTrue(!selection.same(KittPlacement.parse(policy)))
+    }
+
     @Test fun verifiesOriginalBytesAndRejectsTampering() {
         val key = Ed25519PrivateKeyParameters(ByteArray(32) { it.toByte() }, 0)
         val payload = ("nodexlm/runtime-policy/v1\u0000" +

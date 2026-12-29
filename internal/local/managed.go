@@ -39,6 +39,9 @@ type Managed struct {
 	Backend                                      string
 	KittComputeBackend, KittRPCKey               string
 	KittReadyStatus                              KittStatus
+	KittSplit                                    string
+	KittCalibrate                                bool
+	KittCalibration                              KittCalibration
 	Threads, ContextTokens                       int
 	ThreadsBatch, PromptCacheMiB                 int
 	ParallelSlots                                int
@@ -353,6 +356,8 @@ func (m *Managed) ensure(ctx context.Context) error {
 		}()
 		launch.Args = append(launch.Args, "--state-dir", stateDir)
 		launch.Env = append(launch.Env, "XDG_DATA_HOME="+stateDir)
+		m.KittCalibration = KittCalibration{}
+
 	}
 	cmd := exec.Command(launch.Binary, launch.Args...)
 	// Bundled llama.cpp binaries load libggml.so from their own directory.
@@ -395,6 +400,9 @@ func (m *Managed) ensure(ctx context.Context) error {
 			cmd.Env = append(llamaruntime.NativeEnvironment(launch.Binary), launch.Env...)
 			if m.Backend == BackendKitt {
 				cmd.Env = stripKittUnsafeEnv(cmd.Env)
+				if m.KittCalibrate && len(m.RPCServers) > 0 {
+					cmd.Env = append(cmd.Env, "KITT_RPC_CALIBRATION_REPORT="+filepath.Join(stateDir, "stage-calibration.json"))
+				}
 			}
 		}
 	}
@@ -477,6 +485,11 @@ func (m *Managed) ensure(ctx context.Context) error {
 			}
 			if stateDir != "" {
 				dir := stateDir
+				if m.KittCalibrate && len(m.RPCServers) > 0 {
+					if c, e := readKittCalibration(filepath.Join(dir, "stage-calibration.json"), nctx, meta.BlockCount, m.RPCServers); e == nil {
+						m.KittCalibration = c
+					}
+				}
 				stateDir = ""
 				m.runtimeRelease = func() { _ = os.RemoveAll(dir) }
 				m.KittReadyStatus = endpoint.KittReadyStatus

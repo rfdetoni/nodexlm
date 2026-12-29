@@ -5,12 +5,14 @@ import (
 	"errors"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/hardware"
 	"github.com/rfdetoni/nodexlm/internal/kittruntime"
 	"github.com/rfdetoni/nodexlm/internal/local"
+	"github.com/rfdetoni/nodexlm/internal/protocol"
 	"github.com/rfdetoni/nodexlm/internal/rpcmesh"
 )
 
@@ -20,6 +22,16 @@ func (m *Manager) SetKittRPCController(mode func(context.Context, string, string
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.kittRPCMode, m.kittRPCReset, m.kittRPCProvider = mode, reset, provider
+}
+func (m *Manager) SetKittCalibrationRecorder(recorder func(local.KittCalibration, []RPCGuest, protocol.Device)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.kittCalibrationRecorder = recorder
+}
+func (m *Manager) SetKittRPCPlannedController(planned func(context.Context, string, string, string, uint32, protocol.Device) (string, int, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.kittRPCPlanned = planned
 }
 func (m *Manager) resetKittRPC() {
 	m.mu.Lock()
@@ -31,7 +43,7 @@ func (m *Manager) resetKittRPC() {
 }
 func (m *Manager) loadKittDistributed(ctx context.Context, s Settings, path string, meta local.GGUFInfo) error {
 	m.mu.Lock()
-	mode, provider, stats := m.kittRPCMode, m.kittRPCProvider, m.rpcStatsProvider
+	mode, provider, stats, recorder, planned := m.kittRPCMode, m.kittRPCProvider, m.rpcStatsProvider, m.kittCalibrationRecorder, m.kittRPCPlanned
 	m.mu.Unlock()
 	if mode == nil || provider == nil {
 		return errors.New("KITT RPC requires coordinator support")
@@ -61,7 +73,17 @@ func (m *Manager) loadKittDistributed(ctx context.Context, s Settings, path stri
 	default:
 		return errors.New("unsupported KITT RPC KV")
 	}
-	key, count, err := mode(ctx, path, kv, effectivePlacementStrategy(s.PlacementStrategy))
+	host := hardware.Collect("host", nil)
+	host.ID = "host"
+	host.Runtime.KittBackend = s.HostGPU
+	var key string
+	var count int
+	var err error
+	if planned != nil {
+		key, count, err = planned(ctx, path, kv, effectivePlacementStrategy(s.PlacementStrategy), uint32(s.ContextTokens), host)
+	} else {
+		key, count, err = mode(ctx, path, kv, effectivePlacementStrategy(s.PlacementStrategy))
+	}
 	if err != nil {
 		return err
 	}
@@ -78,12 +100,37 @@ func (m *Manager) loadKittDistributed(ctx context.Context, s Settings, path stri
 		return err
 	}
 	guests := provider()
-	sort.Slice(guests, func(i, j int) bool { return guests[i].ID < guests[j].ID })
+	sort.Slice(guests, func(i, j int) bool {
+		if guests[i].KittLayerStart != guests[j].KittLayerStart {
+			return guests[i].KittLayerStart < guests[j].KittLayerStart
+		}
+		return guests[i].ID < guests[j].ID
+	})
+	var split []string
+	next := 0
+	for _, guest := range guests {
+		if guest.KittLayerEnd == 0 {
+			continue
+		}
+		if guest.KittLayerStart != next || guest.KittLayerEnd <= next || guest.KittLayerEnd >= int(meta.BlockCount) {
+			return errors.New("invalid signed KITT stage range")
+		}
+		split = append(split, strconv.Itoa(guest.KittLayerEnd-next))
+		next = guest.KittLayerEnd
+	}
+	if len(split) > 0 {
+		if len(split) != len(guests) {
+			return errors.New("mixed scoped and unscoped KITT placement")
+		}
+		split = append(split, strconv.Itoa(int(meta.BlockCount)-next))
+	}
 	if len(guests) > int(meta.BlockCount)-1 {
 		return errors.New("too many Guests for KITT RPC layer stages")
 	}
 	engine := managedFromSettings(s, "", path, s.Model, "")
 	engine.KittRPCKey = key
+	engine.KittSplit = strings.Join(split, ",")
+	engine.KittCalibrate = recorder != nil && len(split) > 0
 	engine.GPULayers = "all"
 	ids := make([]string, 0, len(guests))
 	for _, guest := range guests {
@@ -101,6 +148,9 @@ func (m *Manager) loadKittDistributed(ctx context.Context, s Settings, path stri
 		return err
 	}
 	finish := time.Now()
+	if recorder != nil && len(engine.KittCalibration.Samples) > 0 {
+		recorder(engine.KittCalibration, guests, host)
+	}
 	fingerprint := m.benchmarkSignature(s, s.Model)
 	m.mu.Lock()
 	defer m.mu.Unlock()
