@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package dev.nodexlm.app
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Process
 import java.io.DataInputStream
@@ -82,9 +83,9 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
             sha.update("no-aux".toByteArray(Charsets.US_ASCII))
             return hex(sha.digest())
         }
-        private fun digests(file: File, cancelled: () -> Boolean): Pair<String, String> {
+        private fun digests(file: File, needsNativeIdentity: Boolean, cancelled: () -> Boolean): Pair<String, String> {
             val sha = MessageDigest.getInstance("SHA-256")
-            val native = nativeHasher(file.length())
+            val native = if (needsNativeIdentity) nativeHasher(file.length()) else null
             file.inputStream().use { input ->
                 val buffer = ByteArray(128 * 1024)
                 while (true) {
@@ -92,10 +93,10 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
                     val count = input.read(buffer)
                     if (count < 0) break
                     sha.update(buffer, 0, count)
-                    native.update(buffer, 0, count)
+                    native?.update(buffer, 0, count)
                 }
             }
-            return hex(sha.digest()) to finishNative(native)
+            return hex(sha.digest()) to (native?.let(::finishNative) ?: "")
         }
     }
 
@@ -157,7 +158,7 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
         val directory = if (persistent) root else java.nio.file.Files.createTempDirectory(root.toPath(), ".ephemeral-").toFile().also { temporaryDir = it }
         val output = File(directory, placement.digest + ".gguf")
         if (output.isFile) {
-            val (raw, native) = digests(output, cancelled)
+            val (raw, native) = digests(output, placement.stageOrigin.isEmpty(), cancelled)
             check(output.length() == placement.size && raw == placement.digest) {
                 "KITT checkpoint cache integrity mismatch"
             }
@@ -220,7 +221,7 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
             }
         }
         check(!closed && !cancelled() && count == placement.size && stage.length() == placement.size) { "KITT checkpoint transfer interrupted" }
-        val (raw, native) = digests(stage, cancelled)
+        val (raw, native) = digests(stage, placement.stageOrigin.isEmpty(), cancelled)
         if (raw != placement.digest) {
             stage.delete()
             error("KITT checkpoint SHA-256 mismatch")
@@ -236,19 +237,28 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
     }
 
     fun start(endpoint: String, node: String, token: String, cert: ByteArray, mode: String, threads: Int,
-              reserveMiB: Long, contributionMiB: Long, availableMiB: Long, cancelled: () -> Boolean) {
+              configuredReserveMiB: Int, contributionMiB: Long, cancelled: () -> Boolean) {
         check(if (placement.backend == "cpu") cpuCandidate(context, mode) else vulkanCandidate(context, mode))
         val executable = executable(context)
         val pinnedSource = context.assets.open("kitt-inference/source-commit").bufferedReader().use { it.readText().trim() }
         val packagedHash = context.assets.open("kitt-inference/sha256").bufferedReader().use { it.readText().trim().substringBefore(' ') }
         check(pinnedSource == SOURCE && packagedHash.matches(Regex("[0-9a-f]{64}")) &&
-            digests(executable, cancelled).first == packagedHash) { "Packaged KITT executable integrity mismatch" }
+            digests(executable, false, cancelled).first == packagedHash) { "Packaged KITT executable integrity mismatch" }
         val model = checkpoint(endpoint, node, token, cert, cancelled)
         // Choose an ephemeral loopback port. The authenticated HELLO below verifies
         // that the actual pinned worker, not another listener, owns it.
         port = ServerSocket().use { socket ->
             socket.bind(InetSocketAddress("127.0.0.1", 0)); socket.localPort
         }
+        // A large download can take minutes; size the stage using memory
+        // available now, not the pre-download snapshot.
+        val mib = 1L shl 20
+        val info = ActivityManager.MemoryInfo()
+        (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(info)
+        check(!info.lowMemory) { "Android reports insufficient memory for KITT stage" }
+        val reserve = GuestResourceBudget.reserveBytes(configuredReserveMiB, info.totalMem, info.threshold)
+        val reserveMiB = reserve / mib + if (reserve % mib == 0L) 0L else 1L
+        val availableMiB = info.availMem / mib
         val args = mutableListOf(executable.absolutePath, "rpc-worker", "--model", model.absolutePath,
             "--addr", "127.0.0.1:$port", "--backend", placement.backend, "--device", "0", "--kv", placement.kv,
             "--threads", threads.toString(), "--ram-margin", reserveMiB.coerceAtLeast(512).toString())

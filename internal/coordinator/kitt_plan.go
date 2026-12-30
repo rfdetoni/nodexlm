@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/clusterplan"
@@ -25,12 +26,16 @@ type kittStageObservation struct {
 	Time    time.Time
 	Layers  int
 	StageMS float64
+	LinkMS  float64 `json:",omitempty"`
 }
 
 // Identity includes model raw/native hashes, runtime pin, workload, device,
 // driver and backend. Volatile runtime flags are not hardware identity.
 func kittStageObservationKey(p *kittPlacement, d protocol.Device, backend string) string {
-	d.Runtime = protocol.RuntimeCapability{}
+	d.Runtime = protocol.RuntimeCapability{KittCPUThreads: d.Runtime.KittCPUThreads}
+	if backend == "cpu" {
+		d.GPUs = nil // CPU stage timings do not depend on which graphics heaps are advertised
+	}
 	key, _ := json.Marshal([]any{p.digest, p.origin, kittruntime.SourceCommit, p.kv, p.ctxTokens, hardware.BenchmarkIdentity(d), backend})
 	h := sha256.Sum256(key)
 	return hex.EncodeToString(h[:])
@@ -102,39 +107,71 @@ func (s *Server) saveKittObservationsLocked(out map[string]kittStageObservation)
 
 // Memory budget for one actual backend: do not combine RAM and VRAM.
 func kittStageBudget(d protocol.Device, backend string) uint64 {
-	if backend == "cpu" || d.Platform == "android" {
-		available := d.AvailableRAMBytes
-		reserve := max(uint64(512<<20), d.MemoryReserveBytes)
-		if available <= reserve {
+	const margin = uint64(512 << 20)
+	reserve := max(margin, d.MemoryReserveBytes)
+	// Work with remaining bytes before multiplying; malformed telemetry must
+	// not wrap an unsigned product. No GPU heap is added to shared RAM.
+	headroom := func(free, keep uint64) uint64 {
+		if free <= keep {
 			return 0
 		}
-		available = (available - reserve) * 80 / 100
-		if d.MaxContributionBytes > 0 {
-			available = min(available, d.MaxContributionBytes)
-		}
-		return available
+		b := free - keep
+		return (b/5)*4 + (b%5)*4/5
 	}
-	var best uint64
-	found := false
-	for _, g := range d.GPUs {
-		if backend == "cuda" && g.Vendor != "nvidia" || backend == "hip" && g.Vendor != "amd" {
-			continue
+	ram := headroom(d.AvailableRAMBytes, reserve)
+	var budget uint64
+	switch backend {
+	case "cpu":
+		budget = ram
+	case "cuda", "hip", "vulkan":
+		// Device ordinal zero is not mapped to the Host inventory. Stay safe
+		// on mixed GPUs by using the smallest matching physical budget.
+		found := false
+		for _, g := range d.GPUs {
+			vendor := strings.ToLower(g.Vendor)
+			if backend == "cuda" && !strings.Contains(vendor, "nvidia") ||
+				backend == "hip" && !strings.Contains(vendor, "amd") && !strings.Contains(vendor, "ati") {
+				continue
+			}
+			if d.Platform == "android" && g.VRAMBytes == 0 && g.FreeVRAMBytes == 0 {
+				continue // may be unpublished before native preflight
+			}
+			free := g.FreeVRAMBytes
+			if g.VRAMBytes != 0 {
+				free = min(free, g.VRAMBytes)
+			}
+			heapReserve := margin
+			if d.Platform == "android" {
+				heapReserve = reserve
+			}
+			heap := headroom(free, heapReserve)
+			if d.Platform == "android" || g.MemoryType == "shared" {
+				heap = min(heap, ram)
+			}
+			if !found || heap < budget {
+				budget, found = heap, true
+			}
 		}
-		// Default device index is zero; until driver ordinal mapping is available,
-		// use the most conservative matching capacity.
-		var budget uint64
-		if g.FreeVRAMBytes > 512<<20 {
-			budget = (g.FreeVRAMBytes - (512 << 20)) * 80 / 100
-		}
-		if !found || budget < best {
-			best = budget
-			found = true
+		if !found && d.Platform == "android" && backend == "vulkan" {
+			budget = ram // no heap report yet; worker LOAD still enforces the limit
 		}
 	}
-	if d.MaxContributionBytes > 0 {
-		best = min(best, d.MaxContributionBytes)
+	if d.MaxContributionBytes != 0 {
+		budget = min(budget, d.MaxContributionBytes)
 	}
-	return best
+	return budget
+}
+
+// Use only recent bidirectional observations on the authenticated link.
+func (s *Server) kittLinkLocked(id string) clusterplan.KittStageCandidate {
+	c := clusterplan.KittStageCandidate{ID: id}
+	if history := s.measurements[id]; len(history) > 0 {
+		last := history[len(history)-1]
+		if age := time.Since(last.MeasuredAt); age >= 0 && age < time.Hour && last.DirectionalSamples >= 2 {
+			c.RTTMS, c.UploadMiBPS, c.DownloadMiBPS = last.RoundTripMS, last.UploadMiBPerSecond, last.DownloadMiBPerSecond
+		}
+	}
+	return c
 }
 
 // planKittStagesLocked creates exact signed ranges before export. Never use
@@ -156,18 +193,13 @@ func (s *Server) planKittStagesLocked(p *kittPlacement, meta local.GGUFInfo, ctx
 		return err
 	}
 	p.ctxTokens = ctxTokens
+	p.activationBytes = uint64(meta.EmbeddingLength) * 4
 	observations := s.loadKittObservationsLocked()
 	makeCandidate := func(d protocol.Device, backend string) clusterplan.KittStageCandidate {
-		c := clusterplan.KittStageCandidate{ID: d.ID, CapacityBytes: kittStageBudget(d, backend), ThermalStatus: d.ThermalStatus}
+		c := s.kittLinkLocked(d.ID)
+		c.CapacityBytes, c.ThermalStatus = kittStageBudget(d, backend), d.ThermalStatus
 		if sample, ok := observations[kittStageObservationKey(p, d, backend)]; ok {
-			c.StageMS, c.MeasuredLayers = sample.StageMS, sample.Layers
-		}
-		if history := s.measurements[d.ID]; len(history) > 0 {
-			last := history[len(history)-1]
-			age := time.Since(last.MeasuredAt)
-			if age >= 0 && age < time.Hour && last.DirectionalSamples >= 2 {
-				c.RTTMS, c.UploadMiBPS, c.DownloadMiBPS = last.RoundTripMS, last.UploadMiBPerSecond, last.DownloadMiBPerSecond
-			}
+			c.StageMS, c.MeasuredLayers, c.MeasuredLinkMS = sample.StageMS, sample.Layers, sample.LinkMS
 		}
 		return c
 	}
@@ -175,10 +207,21 @@ func (s *Server) planKittStagesLocked(p *kittPlacement, meta local.GGUFInfo, ctx
 	candidates := make([]clusterplan.KittStageCandidate, 0, len(p.nodes))
 	for id, backend := range p.nodes {
 		if n := s.nodes[id]; n != nil {
-			candidates = append(candidates, makeCandidate(n.device, backend))
+			c := makeCandidate(n.device, backend)
+			// The candidate flag is false when the Guest explicitly requested
+			// GPU-only. Only these dense F16 models allow CPU native stages.
+			if strategy == "speed" && backend != "cpu" && p.kv == "f16" &&
+				n.device.Runtime.KittRPCCPUCandidate && n.device.AvailableRAMBytes > max(uint64(512<<20), n.device.MemoryReserveBytes)+(512<<20) {
+				cpu := makeCandidate(n.device, "cpu")
+				if cpu.FasterAlternative(c, len(costs), p.activationBytes) {
+					c = cpu
+					p.nodes[id] = "cpu"
+				}
+			}
+			candidates = append(candidates, c)
 		}
 	}
-	ranges, err := clusterplan.PlanKittStages(costs, meta.NonBlockBytes+(256<<20), h, candidates, uint64(meta.EmbeddingLength)*4, strategy)
+	ranges, err := clusterplan.PlanKittStages(costs, meta.NonBlockBytes+(256<<20), h, candidates, p.activationBytes, strategy)
 	if err != nil {
 		return err
 	}
@@ -238,7 +281,13 @@ func (s *Server) RecordKittCalibration(report local.KittCalibration, endpointNod
 			return errors.New("missing KITT Host calibration")
 		}
 		end = sample.End
-		out[kittStageObservationKey(p, d, backend)] = kittStageObservation{now, sample.End - sample.Start, sample.StageMS}
+		obs := kittStageObservation{Time: now, Layers: sample.End - sample.Start, StageMS: sample.StageMS}
+		if sample.Endpoint != "" {
+			if link := s.kittLinkLocked(d.ID).LinkMS(p.activationBytes); link > 0 && link < obs.StageMS {
+				obs.LinkMS = link
+			}
+		}
+		out[kittStageObservationKey(p, d, backend)] = obs
 	}
 	return s.saveKittObservationsLocked(out)
 }

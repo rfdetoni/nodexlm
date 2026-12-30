@@ -438,6 +438,12 @@ pub extern "system" fn Java_dev_nodexlm_app_NativeRustRpc_start(
     response(&mut env, result.err().unwrap_or(""))
 }
 #[no_mangle]
+pub extern "system" fn Java_dev_nodexlm_app_NativeRustRpc_recommendedThreads(
+    _: JNIEnv<'_>, _: JObject<'_>, logical: jint,
+) -> jint {
+    affinity::recommended_threads(logical)
+}
+#[no_mangle]
 pub extern "system" fn Java_dev_nodexlm_app_NativeRustRpc_stop(_: JNIEnv<'_>, _: JObject<'_>) {
     if let Some(c) = current() { c.stop.send_replace(true); }
 }

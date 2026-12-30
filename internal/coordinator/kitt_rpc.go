@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/rfdetoni/nodexlm/internal/config"
@@ -29,18 +30,19 @@ import (
 // kittPlacement is scoped to one explicit distributed model load. The selected
 // file descriptor is held until unload; credentials never enter persisted state.
 type kittPlacement struct {
-	file        *os.File
-	digest      string
-	size        int64
-	key         string
-	kv          string
-	nodes       map[string]string
-	artifacts   map[string]*kittStageArtifact
-	artifactDir string
-	origin      string
-	ranges      map[string][2]int
-	ctxTokens   uint32
-	transfer    map[string]*kittTransfer
+	file            *os.File
+	digest          string
+	size            int64
+	key             string
+	kv              string
+	nodes           map[string]string
+	artifacts       map[string]*kittStageArtifact
+	artifactDir     string
+	origin          string
+	ranges          map[string][2]int
+	activationBytes uint64
+	ctxTokens       uint32
+	transfer        map[string]*kittTransfer
 }
 
 // Match policy to platform and measured resources, never infer mobile GPU
@@ -53,7 +55,7 @@ func kittCandidateBackend(d protocol.Device, cpuAllowed bool) string {
 	}
 	gpu := kittruntime.SelectComputeBackend(d.GPUs)
 	if android {
-		if d.Runtime.KittRPCVulkanCandidate && d.AvailableRAMBytes > max(uint64(512<<20), d.MemoryReserveBytes)+(512<<20) {
+		if d.Runtime.KittRPCVulkanCandidate && d.AvailableRAMBytes > max(uint64(512<<20), d.MemoryReserveBytes)+(512<<20) && kittStageBudget(d, "vulkan") > 0 {
 			return "vulkan"
 		}
 	} else {
@@ -73,7 +75,7 @@ func kittCandidateBackend(d protocol.Device, cpuAllowed bool) string {
 				gpu = "cpu"
 			}
 		}
-		if gpu != "cpu" {
+		if gpu != "cpu" && kittStageBudget(d, gpu) > 0 {
 			return gpu
 		}
 	}
@@ -86,12 +88,34 @@ func kittCandidateBackend(d protocol.Device, cpuAllowed bool) string {
 func (s *Server) kittEligibleLocked(n *nodeState) bool {
 	return n != nil && n.device.BuildCommit == s.buildCommit &&
 		n.device.Status == "online" && !n.device.Busy && n.active == "" &&
+		// The Android supervisor starts draining at MODERATE, before the
+		// severe global admission limit. Do not place a new model in this gap.
+		(n.device.Platform != "android" || n.device.ThermalStatus == nil || *n.device.ThermalStatus < 2) &&
 		time.Since(n.device.LastSeen) < heartbeatGrace && n.admission.Reason(n.device) == ""
 }
 
-func (s *Server) kittSelectedLocked(id string) bool {
+func (s *Server) kittAssignedLocked(id string) bool {
 	n := s.nodes[id]
-	return s.kitt != nil && s.kitt.nodes[id] != "" && !s.fenced && !s.draining && n != nil && n.device.BuildCommit == s.buildCommit && n.device.Status == "online" && time.Since(n.device.LastSeen) < heartbeatGrace && n.admission.Reason(n.device) == ""
+	return s.kitt != nil && s.kitt.nodes[id] != "" && !s.fenced && !s.draining && n != nil &&
+		n.device.BuildCommit == s.buildCommit && time.Since(n.device.LastSeen) < heartbeatGrace &&
+		n.admission.Reason(n.device) == ""
+}
+
+func (s *Server) kittSelectedLocked(id string) bool {
+	return s.kittAssignedLocked(id) && s.nodes[id].device.Status == "online"
+}
+
+// A moderate thermal drain withdraws from new work, but must not look like
+// a runtime switch to an already verified Android worker. Only keep its
+// existing signed policy; admission to downloads and tunnels remains closed.
+func (s *Server) kittPolicyActiveLocked(id string) bool {
+	if !s.kittAssignedLocked(id) {
+		return false
+	}
+	d := s.nodes[id].device
+	return d.Status == "online" || (d.Platform == "android" && d.Status == "draining" &&
+		d.UnavailableReason == "thermal" && d.ThermalStatus != nil && *d.ThermalStatus <= 2 &&
+		s.kittRuntimeMatchesLocked(id, d.Runtime))
 }
 
 func (s *Server) kittRuntimeMatchesLocked(id string, c protocol.RuntimeCapability) bool {
@@ -226,19 +250,7 @@ func (s *Server) SetKittRPCPlanned(ctx context.Context, path, kv, strategy strin
 			ids = append(ids, id)
 		}
 		capacity := func(id string) uint64 {
-			d := s.nodes[id].device
-			if p.nodes[id] == "cpu" || d.Platform == "android" {
-				available := d.AvailableRAMBytes - min(d.AvailableRAMBytes, max(uint64(512<<20), d.MemoryReserveBytes))
-				if d.MaxContributionBytes > 0 {
-					available = min(available, d.MaxContributionBytes)
-				}
-				return available
-			}
-			var available uint64
-			for _, g := range d.GPUs {
-				available = max(available, g.FreeVRAMBytes)
-			}
-			return available
+			return kittStageBudget(s.nodes[id].device, p.nodes[id])
 		}
 		sort.Slice(ids, func(i, j int) bool {
 			a, b := capacity(ids[i]), capacity(ids[j])
@@ -322,7 +334,7 @@ func (s *Server) KittRPCIdleNodes() map[string]string {
 // Progress records bytes successfully written to the HTTP stream, not a
 // guessed layer count or an assertion that the Guest verified the hash.
 type kittTransfer struct {
-	sent   int64
+	sent   atomic.Int64
 	active bool
 }
 type KittProvisionStatus struct {
@@ -353,25 +365,21 @@ func (s *Server) KittProvisionSnapshot() map[string]KittProvisionStatus {
 			continue
 		}
 		verified := s.kittSelectedLocked(id) && s.kittRuntimeMatchesLocked(id, n.device.Runtime)
-		out[id] = KittProvisionStatus{Name: n.device.Name, Backend: s.kitt.nodes[id], SentBytes: t.sent, TotalBytes: s.kitt.artifact(id).size, Transferring: t.active, Verified: verified, Ready: verified && ready[id] != ""}
+		out[id] = KittProvisionStatus{Name: n.device.Name, Backend: s.kitt.nodes[id], SentBytes: t.sent.Load(), TotalBytes: s.kitt.artifact(id).size, Transferring: t.active, Verified: verified, Ready: verified && ready[id] != ""}
 	}
 	return out
 }
 
 type kittProgressWriter struct {
 	w io.Writer
-	s *Server
-	p *kittPlacement
 	t *kittTransfer
 }
 
 func (w *kittProgressWriter) Write(b []byte) (int, error) {
 	n, err := w.w.Write(b)
-	w.s.mu.Lock()
-	if w.s.kitt == w.p {
-		w.t.sent += int64(n)
-	}
-	w.s.mu.Unlock()
+	// The counter belongs only to this placement. A retired transfer cannot
+	// update its successor; no global coordinator lock is needed per write.
+	w.t.sent.Add(int64(n))
 	return n, err
 }
 
@@ -436,7 +444,8 @@ func (s *Server) nodeKittModel(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "checkpoint transfer already active")
 		return
 	}
-	t.active, t.sent = true, start
+	t.active = true
+	t.sent.Store(start)
 	defer func() { s.mu.Lock(); t.active = false; s.mu.Unlock() }()
 	reader := &kittModelReader{s: s, id: id, placement: p, r: io.NewSectionReader(artifact.file, start, end-start), ctx: r.Context()}
 	s.mu.Unlock()
@@ -450,7 +459,7 @@ func (s *Server) nodeKittModel(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, artifact.size))
 	}
 	w.WriteHeader(status)
-	_, _ = io.CopyBuffer(&kittProgressWriter{w: w, s: s, p: p, t: t}, reader, make([]byte, 1<<20))
+	_, _ = io.CopyBuffer(&kittProgressWriter{w: w, t: t}, reader, make([]byte, 1<<20))
 
 }
 

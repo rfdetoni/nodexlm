@@ -271,6 +271,10 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 // Validates every externally supplied resource field before it is persisted
 // or included in memory planning. Server-owned identity/status are overwritten.
 func validDevice(d protocol.Device) bool {
+	if d.Runtime.KittCPUThreads < 0 || d.Runtime.KittCPUThreads > 8 ||
+		(d.Runtime.KittCPUThreads != 0 && d.Platform != "android") {
+		return false
+	}
 	if (d.Runtime.KittModelSHA256 != "" && !protocol.IsSHA256Hex(d.Runtime.KittModelSHA256)) || (d.Runtime.KittBackend != "" && d.Runtime.KittBackend != "cpu" && d.Runtime.KittBackend != "cuda" && d.Runtime.KittBackend != "vulkan" && d.Runtime.KittBackend != "hip") || len(d.Name) == 0 || len(d.Name) > 100 || len(d.AppVersion) > 80 || (d.BuildCommit != "" && !protocol.ValidBuildCommit(d.BuildCommit)) ||
 		len(d.Platform) == 0 || len(d.Platform) > 30 ||
 		len(d.Architecture) > 100 || len(d.Models) > 128 || len(d.DecisionModels) > 32 ||

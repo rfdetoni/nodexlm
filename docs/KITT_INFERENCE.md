@@ -71,6 +71,14 @@ execução local, com a revisão, alias, backend e contexto conferidos via
 - Se o modelo não for compatível com RPC próprio, use KITT local ou escolha
   llama.cpp. Não misture protocolos no mesmo modelo.
 
+### Seleção por custo no modo de velocidade
+
+O scheduler compara o tempo nativo do estágio e o custo do enlace medido nas duas direções. Quando há medições tanto na calibração quanto na seleção, ele substitui o custo da rede antiga pelo atual. Sem elas, não supõe que reduzir o estágio reduz proporcionalmente a latência de rede. Em um Guest que aceita CPU e GPU, o Host pode escolher a CPU se os dois backends já foram medidos no mesmo modelo/contexto, a CPU comporta a mesma carga e sua velocidade estimada supera a da GPU em mais de 15% em todas as faixas. Uma configuração GPU-only nunca é substituída. O resultado é uma estimativa de decode, não uma medição de tokens/s do cluster.
+
+No Android, o heap Vulkan informado limita o orçamento junto com a RAM disponível; os dois não são somados. Sem medição do heap no preflight, a RAM com reserva é apenas uma estimativa e o carregamento nativo ainda precisa passar. Threads automáticas consideram a capacidade dos núcleos permitidos pelo Android. CPUs homogêneas ou sem dados usam o padrão conservador; um limite manual tem prioridade. Alterar o limite invalida a comparação da calibração anterior.
+
+Um Guest Android em estado térmico moderado sai de novas colocações. Durante a drenagem, apenas a mesma instância já verificada pode renovar sua política; isso não reabre download nem túnel. Temperatura severa, revogação e o prazo máximo da drenagem continuam valendo.
+
 ## Android
 
 [Android KITT RPC](../android/KITT_RPC.md): APK ARM64 inclui executável PIE

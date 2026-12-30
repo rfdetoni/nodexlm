@@ -74,6 +74,7 @@ class RpcGuestService : Service() {
     private val draining = AtomicBoolean(false)
     @Volatile private var drainReason = ""
     @Volatile private var drainStartedMs = 0L
+    @Volatile private var kittThreads = 0
     private val thermalRecovery = ThermalRecovery()
     private val thermalHeadroomWarningLogged = AtomicBoolean(false)
     private val cpuSampler = CpuUsageSampler()
@@ -151,9 +152,15 @@ class RpcGuestService : Service() {
                 val sslContext = PinnedHostTls.context(cert)
                 // Authenticate and negotiate the Host's release before loading
                 // native backends, allocating RPC memory or opening tunnels.
+                val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+                val requestedThreads = energy.getInt("rpc_threads", 0)
+                // Used unchanged for this service lifetime and its native worker.
+                kittThreads = if (!KittAndroidWorker.available(this)) 0
+                    else if (requestedThreads == 0) NativeRustRpc.recommendedThreads(cores)
+                    else requestedThreads.coerceIn(1, minOf(8, cores))
                 var kittSelection: KittPlacement? = null
                 while (running.get()) {
-                    val directive = HostRuntimePolicy.preflight(this, endpoint, node, token, name, cert, mode)
+                    val directive = HostRuntimePolicy.preflight(this, endpoint, node, token, name, cert, mode, kittThreads)
                     if (!directive.optBoolean("update_required", false)) {
                         runtimeEngine = directive.getString("verified_engine")
                         if (runtimeEngine == "kitt-inference") {
@@ -169,11 +176,12 @@ class RpcGuestService : Service() {
                 check(checkThermalsAndBattery() == null) {
                     "RPC Guest cannot start outside its thermal/energy/memory policy"
                 }
-                val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-                val requestedThreads = energy.getInt("rpc_threads", 0)
-                val threads = if (requestedThreads == 0) {
-                    if (runtimeEngine in setOf("trellis", "kitt-inference")) (cores / 2).coerceIn(1, 8) else NativeRpc.recommendedThreads(cores)
-                } else requestedThreads.coerceIn(1, minOf(8, cores))
+                val threads = when {
+                    runtimeEngine == "kitt-inference" -> kittThreads.also { check(it in 1..8) }
+                    requestedThreads != 0 -> requestedThreads.coerceIn(1, minOf(8, cores))
+                    runtimeEngine == "trellis" -> (cores / 2).coerceIn(1, 8)
+                    else -> NativeRpc.recommendedThreads(cores)
+                }
                 if (runtimeEngine == "kitt-inference") {
                     val worker = KittAndroidWorker(this, requireNotNull(kittSelection),
                         intent.getBooleanExtra(EXTRA_WEIGHT_CACHE, false))
@@ -181,14 +189,10 @@ class RpcGuestService : Service() {
                     if (worker.placement.backend == "vulkan") NativeRpc.initBackends(applicationInfo.nativeLibraryDir)
                     sendHeartbeat(endpoint, node, token, name, mode, sslContext, cert)
                     startHeartbeatLoop(endpoint, node, token, name, mode, sslContext, cert)
-                    val info = ActivityManager.MemoryInfo()
-                    (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(info)
-                    val reserve = GuestResourceBudget.reserveBytes(energy.getInt("rpc_memory_reserve_mib", 0),
-                        info.totalMem, info.threshold)
                     var lastCheck = 0L
                     var unsafePolicy = false
-                    worker.start(endpoint, node, token, cert, mode, threads, (reserve + (1L shl 20) - 1) / (1L shl 20),
-                        energy.getInt("rpc_max_contribution_mib", 0).coerceIn(0, 65536).toLong(), info.availMem / (1L shl 20)) {
+                    worker.start(endpoint, node, token, cert, mode, threads, energy.getInt("rpc_memory_reserve_mib", 0),
+                        energy.getInt("rpc_max_contribution_mib", 0).coerceIn(0, 65536).toLong()) {
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (now - lastCheck >= 1000) {
                             unsafePolicy = checkThermalsAndBattery() != null || now - kittLastPolicy > 45_000
@@ -543,6 +547,7 @@ class RpcGuestService : Service() {
                 .put("rpc_protocol_patch", if (kitt != null) 0 else if (trellis) 3 else BuildConfig.LLAMA_RPC_PATCH)
                 .put("trellis_android_candidate", TrellisAndroidWorker.available(this))
                 .put("kitt_rpc_android_candidate", KittAndroidWorker.available(this))
+                .apply { if (kittThreads > 0) put("kitt_cpu_threads", kittThreads) }
                 .put("kitt_rpc_cpu_candidate", KittAndroidWorker.cpuCandidate(this, mode))
                 .put("kitt_rpc_vulkan_candidate", KittAndroidWorker.vulkanCandidate(this, mode))
                 .put("kitt_backend", if (kitt?.ready == true) kitt.placement.backend else "")

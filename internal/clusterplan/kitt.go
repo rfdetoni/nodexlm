@@ -12,11 +12,11 @@ import (
 // is measured wall time of one token through MeasuredLayers including transport.
 // Missing/incomparable measurements must be represented by zero.
 type KittStageCandidate struct {
-	ID                                         string
-	CapacityBytes                              uint64
-	StageMS, RTTMS, UploadMiBPS, DownloadMiBPS float64
-	MeasuredLayers                             int
-	ThermalStatus                              *int
+	ID                                                         string
+	CapacityBytes                                              uint64
+	StageMS, MeasuredLinkMS, RTTMS, UploadMiBPS, DownloadMiBPS float64
+	MeasuredLayers                                             int
+	ThermalStatus                                              *int
 }
 
 type KittStageRange struct {
@@ -32,24 +32,56 @@ func (c KittStageCandidate) measured() bool {
 	return c.MeasuredLayers > 0 && c.MeasuredLayers <= 512 && positiveRate(c.StageMS) && c.StageMS < 120000
 }
 
+// LinkMS estimates a round trip of one activation from both measured
+// directions. Zero means unavailable, not a zero-cost remote stage.
+func (c KittStageCandidate) LinkMS(activationBytes uint64) float64 {
+	if activationBytes == 0 || c.RTTMS < 0 || !positiveRate(c.UploadMiBPS) || !positiveRate(c.DownloadMiBPS) {
+		return 0
+	}
+	t := c.RTTMS + float64(activationBytes)/float64(MiB)*1000*(1/c.UploadMiBPS+1/c.DownloadMiBPS)
+	if !positiveRate(t) {
+		return 0
+	}
+	return t
+}
+
 func (c KittStageCandidate) cost(n int, activationBytes uint64) float64 {
-	// The measured wall time already includes transport. Remove the known
-	// link estimate before scaling by layers; do not double count network cost.
-	link := 0.0
-	if c.RTTMS >= 0 && c.RTTMS < c.StageMS && positiveRate(c.UploadMiBPS) && positiveRate(c.DownloadMiBPS) {
-		estimate := c.RTTMS + float64(activationBytes)/float64(MiB)*1000*(1/c.UploadMiBPS+1/c.DownloadMiBPS)
-		if estimate < c.StageMS {
-			link = estimate
+	ratio := float64(n) / float64(c.MeasuredLayers)
+	if activationBytes == 0 {
+		return c.StageMS * ratio // local Host
+	}
+	if link := c.LinkMS(activationBytes); link > 0 && c.MeasuredLinkMS > 0 && c.MeasuredLinkMS < c.StageMS {
+		// Separate the link cost observed at calibration from the current
+		// link estimate. Subtracting today's RTT from yesterday's sample
+		// would hide a slowdown after e.g. a switch from Ethernet to Wi-Fi.
+		return link + (c.StageMS-c.MeasuredLinkMS)*ratio
+	}
+	// Without comparable link measurements, scaling the entire RPC sample
+	// down would also scale its fixed latency. Do not award that saving.
+	return c.StageMS * max(1.0, ratio)
+}
+
+// FasterAlternative checks an alternative backend on the *same* Guest. Switch
+// only when both have comparable native samples and the alternative can fit
+// everything the preferred backend could. Use the existing 15% performance
+// margin for a backend change so a noisy sample does not flip the runtime.
+func (c KittStageCandidate) FasterAlternative(preferred KittStageCandidate, layers int, activationBytes uint64) bool {
+	if c.ID != preferred.ID || !c.eligible() || !c.measured() || !preferred.measured() ||
+		c.CapacityBytes < preferred.CapacityBytes || layers < 2 || layers > 512 {
+		return false
+	}
+	for n := 1; n < layers; n++ {
+		if c.cost(n, activationBytes)*1.15 >= preferred.cost(n, activationBytes) {
+			return false
 		}
 	}
-	return link + (c.StageMS-link)*float64(n)/float64(c.MeasuredLayers)
+	return true
 }
 
 type kittPlanState struct {
-	cost   float64
-	count  int
-	ranges []KittStageRange
-	valid  bool
+	cost  float64
+	count int
+	valid bool
 }
 
 // PlanKittStages assigns real contiguous layer ranges in deterministic order.
@@ -124,10 +156,19 @@ func PlanKittStages(layerBytes []uint64, hostNonBlockBytes uint64, host KittStag
 		// Equal count: retain the first deterministic state.
 		return false
 	}
-	dp := make([]kittPlanState, n)
+	// One predecessor per node and end offset is enough to reconstruct the
+	// winning path. Do not allocate or copy an entire path in the search loop.
+	dp, next := make([]kittPlanState, n), make([]kittPlanState, n)
 	dp[0] = kittPlanState{valid: true}
-	for _, g := range candidates {
-		next := append([]kittPlanState(nil), dp...)
+	from := make([]uint16, len(candidates)*n) // start + 1; zero means skipped node
+	costByLength := make([]float64, n)
+	for i, g := range candidates {
+		copy(next, dp)
+		if measured {
+			for length := 1; length < n; length++ {
+				costByLength[length] = g.cost(length, activationBytes)
+			}
+		}
 		for start, prev := range dp {
 			if !prev.valid {
 				continue
@@ -136,19 +177,16 @@ func PlanKittStages(layerBytes []uint64, hostNonBlockBytes uint64, host KittStag
 				if prefix[end]-prefix[start] > g.CapacityBytes {
 					break
 				}
-				candidate := kittPlanState{cost: prev.cost, count: prev.count + 1, valid: true}
-				if measured {
-					candidate.cost += g.cost(end-start, activationBytes)
-				}
+				candidate := kittPlanState{cost: prev.cost + costByLength[end-start], count: prev.count + 1, valid: true}
 				if better(candidate, next[end]) {
-					candidate.ranges = append(append([]KittStageRange(nil), prev.ranges...), KittStageRange{g.ID, start, end})
 					next[end] = candidate
+					from[i*n+end] = uint16(start + 1)
 				}
 			}
 		}
-		dp = next
+		dp, next = next, dp
 	}
-	best := kittPlanState{}
+	best, hostStart := kittPlanState{}, 0
 	for start := 1; start < n; start++ {
 		prev := dp[start]
 		if !prev.valid || prefix[n]-prefix[start] > host.CapacityBytes {
@@ -158,14 +196,25 @@ func PlanKittStages(layerBytes []uint64, hostNonBlockBytes uint64, host KittStag
 			prev.cost += host.cost(n-start, 0)
 		}
 		if better(prev, best) {
-			prev.ranges = append(append([]KittStageRange(nil), prev.ranges...), KittStageRange{host.ID, start, n})
-			best = prev
+			best, hostStart = prev, start
 		}
 	}
 	if !best.valid {
 		return nil, errors.New("no memory-safe KITT stage placement")
 	}
-	return best.ranges, nil
+	ranges := make([]KittStageRange, best.count+1)
+	ranges[best.count] = KittStageRange{host.ID, hostStart, n}
+	for i, at, end := len(candidates)-1, best.count, hostStart; i >= 0 && at > 0; i-- {
+		prev := from[i*n+end]
+		if prev == 0 {
+			continue
+		}
+		start := int(prev) - 1
+		at--
+		ranges[at] = KittStageRange{candidates[i].ID, start, end}
+		end = start
+	}
+	return ranges, nil
 }
 
 // KittLayerCosts budgets each physical dense transformer block plus a

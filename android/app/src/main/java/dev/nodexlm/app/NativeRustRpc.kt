@@ -5,6 +5,7 @@ package dev.nodexlm.app
 internal object NativeRustRpc {
     init { System.loadLibrary("nodexlm_rpc") }
     external fun start(host: String, port: Int, node: String, token: String, cert: ByteArray, socket: String, efficientCores: Boolean, compression: Boolean): String
+    external fun recommendedThreads(logical: Int): Int
     external fun stop()
     external fun setDraining(draining: Boolean)
     external fun isRunning(): Boolean

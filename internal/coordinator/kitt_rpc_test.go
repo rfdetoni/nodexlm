@@ -277,6 +277,44 @@ func TestKittAndroidAdmissionRequiresPackagedCandidateAndCompatibleCPU(t *testin
 	}
 }
 
+func TestKittThermalDrainRenewsOnlyVerifiedRuntime(t *testing.T) {
+	s, err := New(adminSecret, joinSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.CloseRPC()
+	rev := strings.Repeat("a", 40)
+	s.RequireBuild(rev, "test")
+	model := strings.Repeat("c", 64)
+	temp := 2
+	d := protocol.Device{ID: "phone", Platform: "android", Status: "draining", UnavailableReason: "thermal", BuildCommit: rev,
+		ThermalStatus: &temp, LastSeen: time.Now(), Runtime: protocol.RuntimeCapability{
+			Engine: kittruntime.Engine, Version: kittruntime.Version, RPCSourceCommit: kittruntime.SourceCommit,
+			KittBackend: "cpu", RPCProtocolMajor: kittruntime.RPCMajor, RPCDevices: []string{"cpu"}, KittModelSHA256: model,
+		}}
+	s.nodes[d.ID] = &nodeState{device: d}
+	s.kitt = &kittPlacement{nodes: map[string]string{d.ID: "cpu"}, digest: model, size: 256, kv: "f16", key: strings.Repeat("d", 64)}
+	if s.kittSelectedLocked(d.ID) || !s.kittPolicyActiveLocked(d.ID) ||
+		s.runtimePolicyLocked(d.ID).Policy.Engine != kittruntime.Engine {
+		t.Fatal("thermal drain must neither admit new work nor restart an existing worker")
+	}
+	s.nodes[d.ID].device.Status = "online"
+	if s.kittEligibleLocked(s.nodes[d.ID]) {
+		t.Fatal("new placement admitted at Android drain threshold")
+	}
+	s.nodes[d.ID].device.Status = "draining"
+	temp = 3
+	if s.kittPolicyActiveLocked(d.ID) {
+		t.Fatal("severe heat cannot renew KITT")
+	}
+	temp = 1
+	s.nodes[d.ID].device.Runtime.KittModelSHA256 = ""
+	if s.kittPolicyActiveLocked(d.ID) {
+		t.Fatal("draining unverified worker received model policy")
+	}
+	s.kitt = nil
+}
+
 func TestKittScopedSignedRangeAndRevocation(t *testing.T) {
 	s, err := New(adminSecret, joinSecret)
 	if err != nil {

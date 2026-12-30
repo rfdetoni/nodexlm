@@ -121,7 +121,7 @@ internal object HostRuntimePolicy {
     }
 
     fun preflight(context: Context, endpoint: String, node: String, token: String,
-                  name: String, cert: ByteArray, mode: String): JSONObject {
+                  name: String, cert: ByteArray, mode: String, kittThreads: Int): JSONObject {
         val device = JSONObject().put("name", name.take(80)).put("platform", "android")
             .put("architecture", if (android.os.Process.is64Bit()) "arm64-v8a" else "armeabi-v7a")
             .put("cpu_count", Runtime.getRuntime().availableProcessors())
@@ -129,6 +129,7 @@ internal object HostRuntimePolicy {
             .put("app_version", BuildConfig.VERSION_NAME)
             .put("runtime", JSONObject().put("trellis_android_candidate", TrellisAndroidWorker.available(context))
                 .put("kitt_rpc_android_candidate", KittAndroidWorker.available(context))
+                .apply { if (kittThreads > 0) put("kitt_cpu_threads", kittThreads) }
                 .put("kitt_rpc_cpu_candidate", KittAndroidWorker.cpuCandidate(context, mode))
                 .put("kitt_rpc_vulkan_candidate", KittAndroidWorker.vulkanCandidate(context, mode)))
         val c = URL(endpoint.trimEnd('/') + "/v1/nodes/heartbeat").openConnection() as HttpsURLConnection

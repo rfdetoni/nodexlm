@@ -32,7 +32,7 @@ func (s *Server) runtimePolicyLocked(id string) *protocol.SignedRuntimePolicy {
 		IssuedAt:        now.Unix(),
 		ExpiresAt:       now.Add(2 * time.Minute).Unix(),
 	}
-	if s.kittSelectedLocked(id) {
+	if s.kittPolicyActiveLocked(id) {
 		p.Engine, p.SourceCommit, p.Release = kittruntime.Engine, kittruntime.SourceCommit, kittruntime.Version
 		p.RPCMajor, p.RPCMinor, p.RPCPatch = kittruntime.RPCMajor, 0, 0
 		p.ArchiveSHA256 = nil
