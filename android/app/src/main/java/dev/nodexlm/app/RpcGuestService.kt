@@ -547,6 +547,12 @@ class RpcGuestService : Service() {
                 .put("rpc_protocol_patch", if (kitt != null) 0 else if (trellis) 3 else BuildConfig.LLAMA_RPC_PATCH)
                 .put("trellis_android_candidate", TrellisAndroidWorker.available(this))
                 .put("kitt_rpc_android_candidate", KittAndroidWorker.available(this))
+                .apply {
+                    if (KittAndroidWorker.vulkanCandidate(this, mode)) {
+                        KittAndroidWorker.scopedGPURevision().takeIf { it.isNotEmpty() }
+                            ?.let { put("kitt_gpu_scoped_stage_v1", it) }
+                    }
+                }
                 .apply { if (kittThreads > 0) put("kitt_cpu_threads", kittThreads) }
                 .put("kitt_rpc_cpu_candidate", KittAndroidWorker.cpuCandidate(this, mode))
                 .put("kitt_rpc_vulkan_candidate", KittAndroidWorker.vulkanCandidate(this, mode))

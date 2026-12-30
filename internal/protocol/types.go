@@ -66,6 +66,7 @@ type RuntimeCapability struct {
 	KittRPCCPUCandidate     bool     `json:"kitt_rpc_cpu_candidate,omitempty"`
 	KittRPCVulkanCandidate  bool     `json:"kitt_rpc_vulkan_candidate,omitempty"`
 	KittBackend             string   `json:"kitt_backend,omitempty"`
+	KittGPUScopedStageV1    string   `json:"kitt_gpu_scoped_stage_v1,omitempty"`
 	KittCPUThreads          int      `json:"kitt_cpu_threads,omitempty"`
 	KittModelSHA256         string   `json:"kitt_model_sha256,omitempty"`
 	TrellisAndroidCandidate bool     `json:"trellis_android_candidate,omitempty"`

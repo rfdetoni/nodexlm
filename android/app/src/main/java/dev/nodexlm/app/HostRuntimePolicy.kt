@@ -129,6 +129,12 @@ internal object HostRuntimePolicy {
             .put("app_version", BuildConfig.VERSION_NAME)
             .put("runtime", JSONObject().put("trellis_android_candidate", TrellisAndroidWorker.available(context))
                 .put("kitt_rpc_android_candidate", KittAndroidWorker.available(context))
+                .apply {
+                    if (KittAndroidWorker.vulkanCandidate(context, mode)) {
+                        KittAndroidWorker.scopedGPURevision().takeIf { it.isNotEmpty() }
+                            ?.let { put("kitt_gpu_scoped_stage_v1", it) }
+                    }
+                }
                 .apply { if (kittThreads > 0) put("kitt_cpu_threads", kittThreads) }
                 .put("kitt_rpc_cpu_candidate", KittAndroidWorker.cpuCandidate(context, mode))
                 .put("kitt_rpc_vulkan_candidate", KittAndroidWorker.vulkanCandidate(context, mode)))

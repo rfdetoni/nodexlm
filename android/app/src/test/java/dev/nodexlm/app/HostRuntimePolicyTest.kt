@@ -40,10 +40,14 @@ class HostRuntimePolicyTest {
         for ((name, wrong) in listOf("kitt_stage_start" to -1, "kitt_stage_start" to "1",
             "kitt_stage_end" to 1, "kitt_stage_end" to 2.5, "kitt_stage_end" to 512,
             "kitt_stage_origin" to "", "kitt_stage_origin" to "not-a-hash",
-            "kitt_backend" to "vulkan", "kitt_llama_numerics" to true)) {
+            "kitt_backend" to "auto", "kitt_kv" to "q8", "kitt_llama_numerics" to true)) {
             val invalid = JSONObject(policy.toString()).put(name, wrong)
             assertTrue("Accepted bad scope: $name", runCatching { KittPlacement.parse(invalid) }.isFailure)
         }
+        val gpu = JSONObject(policy.toString()).put("kitt_backend", "vulkan")
+        assertEquals(KittAndroidWorker.scopedGPURevision().isNotEmpty(), runCatching { KittPlacement.parse(gpu) }.isSuccess)
+        gpu.put("kitt_kv", "q8")
+        assertTrue(runCatching { KittPlacement.parse(gpu) }.isFailure)
         policy.put("kitt_stage_end", 3)
         assertTrue(!selection.same(KittPlacement.parse(policy)))
         policy.put("kitt_stage_end", 2).put("kitt_stage_origin", "c".repeat(64))

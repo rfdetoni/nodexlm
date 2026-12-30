@@ -57,6 +57,9 @@ func (m *Manager) loadKittDistributed(ctx context.Context, s Settings, path stri
 	if s.HostGPU != "cuda" && s.HostGPU != "vulkan" {
 		return errors.New("KITT RPC requires explicit CUDA or Vulkan Host GPU")
 	}
+	if s.DraftModel != "" || s.SpeculativeTokens != 0 || (s.SpeculativeMode != "" && s.SpeculativeMode != "off") {
+		return errors.New("KITT RPC distributed placement does not support draft/speculative settings")
+	}
 	if s.GPULayers == "0" || explicitPrimary(s.PrimaryNode) {
 		return errors.New("KITT RPC requires automatic layer placement")
 	}

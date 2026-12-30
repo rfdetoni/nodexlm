@@ -40,7 +40,7 @@ func validateKittPolicy(p protocol.RuntimePolicy) error {
 		return errors.New("unsupported KITT signed backend")
 	}
 	if p.KittStageEnd != 0 || p.KittStageStart != 0 || p.KittStageOrigin != "" {
-		if p.KittBackend != "cpu" || !protocol.IsSHA256Hex(p.KittStageOrigin) || p.KittStageStart < 0 || p.KittStageEnd <= p.KittStageStart || p.KittStageEnd >= 512 || p.KittLlamaNumerics {
+		if (p.KittBackend != "cpu" && (kittruntime.GPUScopedStageRevision() == "" || !kittruntime.IsGPUStageBackend(p.KittBackend))) || p.KittKV != "f16" || !protocol.IsSHA256Hex(p.KittStageOrigin) || p.KittStageStart < 0 || p.KittStageEnd <= p.KittStageStart || p.KittStageEnd >= 512 || p.KittLlamaNumerics {
 			return errors.New("invalid signed KITT stage scope")
 		}
 	}
@@ -141,7 +141,7 @@ func runKittGuest(ctx context.Context, cli *netclient.Client, credential protoco
 			if selected == "cpu" {
 				kind = "cpu"
 			}
-			fresh.Runtime = protocol.RuntimeCapability{KittRPCDesktopCandidate: true, KittBackend: selected, KittRPCCPUCandidate: backend == "auto" || backend == "cpu", Engine: kittruntime.Engine, Version: kittruntime.Version, Installed: true, RPCDevices: []string{kind}, RPCProtocolMajor: kittruntime.RPCMajor, RPCSourceCommit: kittruntime.SourceCommit, KittModelSHA256: policy.KittModelSHA256, ReconnectFailures: cli.ReconnectFailures.Load()}
+			fresh.Runtime = protocol.RuntimeCapability{KittRPCDesktopCandidate: true, KittBackend: selected, KittRPCCPUCandidate: backend == "auto" || backend == "cpu", Engine: kittruntime.Engine, Version: kittruntime.Version, Installed: true, RPCDevices: []string{kind}, RPCProtocolMajor: kittruntime.RPCMajor, RPCSourceCommit: kittruntime.SourceCommit, KittModelSHA256: policy.KittModelSHA256, ReconnectFailures: cli.ReconnectFailures.Load(), KittGPUScopedStageV1: fresh.Runtime.KittGPUScopedStageV1}
 		}
 		beat, stop := context.WithTimeout(c, 8*time.Second)
 		defer stop()
@@ -316,6 +316,7 @@ func markKittCandidate(profile *protocol.Device, requested, device string, manag
 		return
 	}
 	profile.Runtime.KittRPCDesktopCandidate = true
+	profile.Runtime.KittGPUScopedStageV1 = kittruntime.GPUScopedStageRevision()
 	if device == "CPU" {
 		requested = "cpu"
 	}

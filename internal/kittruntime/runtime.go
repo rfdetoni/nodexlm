@@ -28,7 +28,28 @@ const (
 	// SourceCommit pins the reviewed KITT native RPC revision.
 	SourceCommit = "51fd7f52b5562c69f0164586c83f72ee3e6d3f46"
 	sourceURL    = "https://github.com/rfdetoni/kitt-inference.git"
+	// GPUScopedStageV1Revision is a reviewed feature pin, not an environment
+	// override. Set it only after the exact source revision is qualified on
+	// explicit GPU backends with the scoped export/load integrity contract.
+	GPUScopedStageV1Revision = ""
 )
+
+// GPUScopedStageRevision exposes an exact build capability to authenticated
+// Hosts. A future release/version alone does not qualify the feature.
+func GPUScopedStageRevision() string {
+	return gpuScopedStageRevision(SourceCommit, GPUScopedStageV1Revision)
+}
+
+func gpuScopedStageRevision(pin, qualified string) string {
+	if protocol.ValidBuildCommit(pin) && pin == qualified {
+		return pin
+	}
+	return ""
+}
+
+func IsGPUStageBackend(backend string) bool {
+	return backend == "cuda" || backend == "hip" || backend == "vulkan"
+}
 
 func Supported() bool {
 	return (runtime.GOOS == "linux" || runtime.GOOS == "windows") && runtime.GOARCH == "amd64"

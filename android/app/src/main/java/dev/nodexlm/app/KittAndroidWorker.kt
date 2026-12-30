@@ -56,7 +56,9 @@ internal class KittPlacement(
             val end = strictRange("kitt_stage_end")
             val llamaNumerics = policy.optBoolean("kitt_llama_numerics")
             require((origin.isEmpty() && start == 0 && end == 0) ||
-                (backend == "cpu" && !llamaNumerics && hash.matches(origin) && start >= 0 && end > start && end < 512)) { "Invalid signed KITT stage" }
+                ((backend == "cpu" || (backend == "vulkan" &&
+                    KittAndroidWorker.scopedGPURevision().isNotEmpty())) &&
+                    kv == "f16" && !llamaNumerics && hash.matches(origin) && start >= 0 && end > start && end < 512)) { "Invalid signed KITT stage" }
             return KittPlacement(digest, size, kv, key, backend, llamaNumerics, origin, start, end)
         }
     }
@@ -71,6 +73,8 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
         private fun executable(context: Context) = File(context.applicationInfo.nativeLibraryDir, WORKER)
         fun available(context: Context): Boolean =
             BuildConfig.KITT_ANDROID_ENABLED && RPC_MAJOR == 3 && Process.is64Bit() && executable(context).let { it.isFile && it.canExecute() }
+        fun scopedGPURevision(): String = BuildConfig.KITT_GPU_SCOPED_STAGE_V1
+            .takeIf { it.isNotEmpty() && it == SOURCE }.orEmpty()
         fun cpuCandidate(context: Context, mode: String) = available(context) && mode != "gpu"
         fun vulkanCandidate(context: Context, mode: String) = available(context) && mode != "cpu" &&
             context.packageManager.hasSystemFeature("android.hardware.vulkan.version", 0x00403000)
@@ -261,7 +265,7 @@ internal class KittAndroidWorker(private val context: Context, val placement: Ki
         val availableMiB = info.availMem / mib
         val args = mutableListOf(executable.absolutePath, "rpc-worker", "--model", model.absolutePath,
             "--addr", "127.0.0.1:$port", "--backend", placement.backend, "--device", "0", "--kv", placement.kv,
-            "--threads", threads.toString(), "--ram-margin", reserveMiB.coerceAtLeast(512).toString())
+            "--threads", threads.toString(), "--mtp", "0", "--spec-type", "none", "--ram-margin", reserveMiB.coerceAtLeast(512).toString())
         val availableBudget = availableMiB - reserveMiB.coerceAtLeast(512)
         check(availableBudget > 0) { "Insufficient Android RAM reserve for KITT stage" }
         val ramCap = if (contributionMiB > 0) minOf(availableBudget, contributionMiB) else availableBudget

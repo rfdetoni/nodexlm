@@ -61,6 +61,15 @@ execução local, com a revisão, alias, backend e contexto conferidos via
   mais metadados de arquitetura; o digest do estágio, a faixa e a identidade
   do checkpoint integral constam da política assinada. GPU e arquiteturas
   ainda não qualificadas mantêm o arquivo completo. Não há arquivo esparso.
+  A opção experimental `NODEXLM_EXPERIMENTAL_KITT_GPU_SCOPED=1` é efetiva
+  somente quando o pin revisado `GPUScopedStageV1Revision` corresponde
+  exatamente a `SourceCommit` no runtime instalado e o Guest anuncia
+  `kitt_gpu_scoped_stage_v1` com a mesma revisão. O pin 0.2.14 não tem
+  esse suporte e o marcador permanece vazio. Quando qualificada, a opção
+  limita-se a Qwen3 denso, GGUF único, tensores F32/F16/Q4_0/Q4_K/Q6_K/Q8_0,
+  KV F16 e CUDA/HIP/Vulkan explícitos, sem draft/LoRA. O exportador nativo
+  recebe `--backend` e valida o escopo. Falhas de exportação, integridade
+  ou execução não causam nova transferência do arquivo completo.
 - Transferências TLS retomam um prefixo usando Range e ETag exatos; o arquivo
   só é publicado após verificação integral do SHA-256. Cache persistente em
   disco somente com `--rpc-cache` (ou opção Android). Revogação interrompe a

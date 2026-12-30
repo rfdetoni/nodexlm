@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 
 	"github.com/rfdetoni/nodexlm/internal/kittruntime"
+	"github.com/rfdetoni/nodexlm/internal/local"
 )
 
 type kittStageArtifact struct {
@@ -40,19 +41,50 @@ func (p *kittPlacement) closeArtifacts() {
 	p.artifactDir = ""
 }
 
-// prepareStageArtifacts runs before publishing a signed policy. All artifacts
-// are privately staged, hashed and held open, and discarded if any export fails.
-// Only qualified CPU ranges use scoped files; other backends remain full-file.
-func (p *kittPlacement) prepareStageArtifacts(ctx context.Context, home, path string, ranges map[string][2]int) error {
-	hasCPU := false
-	for id := range ranges {
-		if p.nodes[id] == "cpu" {
-			hasCPU = true
+// scopedGPUStageEligible never guesses from a version string, device name or
+// quantized model filename. Both endpoints must advertise the qualified pin.
+func scopedGPUStageEligible(revision, guestRevision, backend, arch, kv string, moe, optIn bool) bool {
+	return optIn && revision != "" && guestRevision == revision &&
+		kittruntime.IsGPUStageBackend(backend) && arch == "qwen3" && !moe && kv == "f16"
+}
+
+type stageArtifactRequest struct {
+	id, backend string
+	start, end  int
+}
+
+// Plan exact artifact requests before touching disk or running an exporter.
+func (p *kittPlacement) stageArtifactRequests(ranges map[string][2]int, gpuScoped map[string]bool, blockCount int) ([]stageArtifactRequest, error) {
+	requests := make([]stageArtifactRequest, 0, len(ranges))
+	for id, r := range ranges {
+		backend := p.nodes[id]
+		if backend != "cpu" && !gpuScoped[id] {
+			continue
+		}
+		if r[0] < 0 || r[1] <= r[0] || r[1] >= blockCount || p.kv != "f16" ||
+			(backend != "cpu" && !kittruntime.IsGPUStageBackend(backend)) {
+			return nil, errors.New("invalid KITT scoped stage range or backend")
+		}
+		requests = append(requests, stageArtifactRequest{id, backend, r[0], r[1]})
+	}
+	return requests, nil
+}
+
+// CPU export remains compatible with the existing pin. GPU scope requires
+// host opt-in plus prior qualified advertisement. Never retry full-model
+// provisioning after an explicitly scoped export or integrity failure.
+func (p *kittPlacement) prepareStageArtifacts(ctx context.Context, home, path string, ranges map[string][2]int, gpuScoped map[string]bool, blockCount int) error {
+	requests, err := p.stageArtifactRequests(ranges, gpuScoped, blockCount)
+	if err != nil || len(requests) == 0 {
+		return err
+	}
+	for _, r := range requests {
+		if r.backend != "cpu" {
+			if err := local.ValidateKittGPUStageModel(path); err != nil {
+				return err
+			}
 			break
 		}
-	}
-	if !hasCPU {
-		return nil
 	}
 	binary, err := kittruntime.Ensure(ctx, home)
 	if err != nil {
@@ -70,15 +102,15 @@ func (p *kittPlacement) prepareStageArtifacts(ctx context.Context, home, path st
 			p.closeArtifacts()
 		}
 	}()
-	for id, r := range ranges {
-		if p.nodes[id] != "cpu" {
-			continue
+	for _, r := range requests {
+		file := filepath.Join(dir, fmt.Sprintf("stage-%d-%d.gguf", r.start, r.end))
+		args := []string{"rpc-export", "--model", path, "--layer-range", fmt.Sprintf("%d:%d", r.start, r.end), "--output", file}
+		// The option was added with gpu_scoped_stage_v1. The qualified
+		// exporter must check the requested GPU scope before writing.
+		if r.backend != "cpu" {
+			args = append(args, "--backend", r.backend)
 		}
-		if r[0] < 0 || r[1] <= r[0] {
-			return errors.New("invalid KITT CPU stage range")
-		}
-		file := filepath.Join(dir, fmt.Sprintf("stage-%d-%d.gguf", r[0], r[1]))
-		cmd := exec.CommandContext(ctx, binary, "rpc-export", "--model", path, "--layer-range", fmt.Sprintf("%d:%d", r[0], r[1]), "--output", file)
+		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("KITT stage export: %w", err)
@@ -88,7 +120,7 @@ func (p *kittPlacement) prepareStageArtifacts(ctx context.Context, home, path st
 			return err
 		}
 		st, err := f.Stat()
-		if err != nil || !st.Mode().IsRegular() || st.Size() < 8 {
+		if err != nil || !st.Mode().IsRegular() || st.Size() < 8 || st.Size() >= p.size {
 			f.Close()
 			return errors.New("invalid exported KITT stage")
 		}
@@ -98,7 +130,7 @@ func (p *kittPlacement) prepareStageArtifacts(ctx context.Context, home, path st
 			f.Close()
 			return errors.New("cannot hash exported KITT stage")
 		}
-		p.artifacts[id] = &kittStageArtifact{file: f, digest: hex.EncodeToString(h.Sum(nil)), size: n, start: r[0], end: r[1]}
+		p.artifacts[r.id] = &kittStageArtifact{file: f, digest: hex.EncodeToString(h.Sum(nil)), size: n, start: r.start, end: r.end}
 	}
 	ok = true
 	return nil

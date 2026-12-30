@@ -243,3 +243,70 @@ func TestModelInventoryInvalidatesReplacedFilesAndMissingShards(t *testing.T) {
 		t.Fatalf("missing shard: list=%v error=%v", list, err)
 	}
 }
+
+func TestKittGPUStageRequiresStandaloneDenseSupportedTensors(t *testing.T) {
+	for _, tc := range []struct {
+		name, arch, metadata, filename string
+		kind                           uint32
+		ok                             bool
+	}{
+		{name: "q4", arch: "qwen3", kind: 2, ok: true},
+		{name: "f32", arch: "qwen3", kind: 0, ok: true},
+		{name: "f16", arch: "qwen3", kind: 1, ok: true},
+		{name: "q8", arch: "qwen3", kind: 8, ok: true},
+		{name: "q4k", arch: "qwen3", kind: 12, ok: true},
+		{name: "q6k", arch: "qwen3", kind: 14, ok: true},
+		{name: "qwen2", arch: "qwen2", kind: 2},
+		{name: "moe", arch: "qwen3moe", kind: 2},
+		{name: "aux_type", arch: "qwen3", kind: 13},
+		{name: "shard", arch: "qwen3", kind: 2, filename: "model-00001-of-00002.gguf"},
+		{name: "renamed_shard", arch: "qwen3", kind: 2, metadata: "split.count"},
+		{name: "adapter", arch: "qwen3", kind: 2, metadata: "adapter.type"},
+		{name: "existing_stage", arch: "qwen3", kind: 2, metadata: "kitt.stage.start"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := ggufTestFile(tc.arch, 0, 0)
+			binary.LittleEndian.PutUint64(raw[8:16], 33)
+			if tc.metadata != "" {
+				cnt := binary.LittleEndian.Uint64(raw[16:24])
+				binary.LittleEndian.PutUint64(raw[16:24], cnt+1)
+			}
+			var b bytes.Buffer
+			b.Write(raw)
+			write := func(v any) { _ = binary.Write(&b, binary.LittleEndian, v) }
+			if tc.metadata != "" {
+				write(uint64(len(tc.metadata)))
+				b.WriteString(tc.metadata)
+				write(uint32(ggufUint32))
+				write(uint32(2))
+			}
+			var offset uint64
+			block, bytesPerBlock := tensorTypeSize(tc.kind)
+			for i := 0; i < 33; i++ {
+				name := fmt.Sprintf("blk.%d.weight", i)
+				if i == 32 {
+					name = "token_embd.weight"
+				}
+				write(uint64(len(name)))
+				b.WriteString(name)
+				write(uint32(1))
+				write(uint64(256))
+				write(tc.kind)
+				write(offset)
+				offset += 256 / block * bytesPerBlock
+			}
+			b.Write(make([]byte, offset+32))
+			filename := tc.filename
+			if filename == "" {
+				filename = "model.gguf"
+			}
+			path := filepath.Join(t.TempDir(), filename)
+			if err := os.WriteFile(path, b.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateKittGPUStageModel(path); (err == nil) != tc.ok {
+				t.Fatalf("qualification = %v, expected %v", err, tc.ok)
+			}
+		})
+	}
+}

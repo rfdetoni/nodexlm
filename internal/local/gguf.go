@@ -33,6 +33,8 @@ type GGUFInfo struct {
 	IsMoE           bool     `json:"moe"`
 	BlockBytes      []uint64 `json:"-"`
 	NonBlockBytes   uint64   `json:"-"`
+	// Scoped export is only defined for a complete standalone checkpoint.
+	scopeBlocked bool
 
 	Trellis bool `json:"-"`
 }
@@ -190,6 +192,33 @@ func InspectGGUF(path string) (GGUFInfo, error) {
 	return inspectGGUF(path, nil)
 }
 
+// ValidateKittGPUStageModel performs metadata/tensor preflight only. The
+// pinned native exporter then validates each selected tensor geometry and
+// the worker still verifies signed digests and stage identity at LOAD.
+func ValidateKittGPUStageModel(path string) error {
+	shards, err := catalog.ShardNames(filepath.Base(path))
+	if err != nil || len(shards) != 1 {
+		return errors.New("KITT scoped GPU requires a single GGUF file")
+	}
+	info, err := inspectGGUF(path, func(kind uint32, name string) error {
+		switch kind {
+		case 0, 1, 2, 8, 12, 14: // F32, F16, Q4_0, Q8_0, Q4_K, Q6_K
+			return nil
+		default:
+			return fmt.Errorf("KITT scoped GPU unsupported tensor type %d in %q", kind, name)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if info.Architecture != "qwen3" || info.IsMoE || info.ExpertCount != 0 ||
+		info.scopeBlocked || info.BlockCount < 2 || info.BlockCount > 512 ||
+		len(info.BlockBytes) != int(info.BlockCount) || info.NonBlockBytes == 0 {
+		return errors.New("KITT scoped GPU requires a complete dense Qwen3 checkpoint without adapters")
+	}
+	return nil
+}
+
 // InspectBundledGGUF validates every shard's tensor descriptors against the
 // pinned runtime before any native startup, RPC handshake or weight transfer.
 // Generic metadata inspection remains available for explicitly custom engines.
@@ -280,7 +309,10 @@ func inspectGGUF(path string, validate func(uint32, string) error) (GGUFInfo, er
 		if err != nil {
 			return GGUFInfo{}, err
 		}
-		capture := strings.HasSuffix(key, ".pooling_type") || key == "general.architecture" || strings.HasSuffix(key, ".expert_count") || strings.HasSuffix(key, ".expert_used_count") || strings.HasSuffix(key, ".block_count") || strings.HasSuffix(key, ".embedding_length") || strings.HasSuffix(key, ".attention.head_count") || strings.HasSuffix(key, ".attention.head_count_kv") || strings.HasSuffix(key, ".attention.key_length") || strings.HasSuffix(key, ".attention.value_length")
+		if strings.HasPrefix(key, "split.") || strings.HasPrefix(key, "adapter.") || strings.HasPrefix(key, "kitt.stage.") {
+			result.scopeBlocked = true
+		}
+		capture := key == "general.type" || strings.HasSuffix(key, ".pooling_type") || key == "general.architecture" || strings.HasSuffix(key, ".expert_count") || strings.HasSuffix(key, ".expert_used_count") || strings.HasSuffix(key, ".block_count") || strings.HasSuffix(key, ".embedding_length") || strings.HasSuffix(key, ".attention.head_count") || strings.HasSuffix(key, ".attention.head_count_kv") || strings.HasSuffix(key, ".attention.key_length") || strings.HasSuffix(key, ".attention.value_length")
 		value, text, err := g.value(kind, capture)
 		if err != nil {
 			return GGUFInfo{}, fmt.Errorf("GGUF metadata %s: %w", key, err)
@@ -291,6 +323,8 @@ func inspectGGUF(path string, validate func(uint32, string) error) (GGUFInfo, er
 		switch {
 		case key == "general.architecture":
 			result.Architecture = text
+		case key == "general.type" && text != "model":
+			result.scopeBlocked = true
 		case strings.HasSuffix(key, ".block_count"):
 			blocks, blockKey = value, key
 		case strings.HasSuffix(key, ".expert_count"):

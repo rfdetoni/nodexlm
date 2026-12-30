@@ -271,6 +271,9 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 // Validates every externally supplied resource field before it is persisted
 // or included in memory planning. Server-owned identity/status are overwritten.
 func validDevice(d protocol.Device) bool {
+	if d.Runtime.KittGPUScopedStageV1 != "" && !protocol.ValidBuildCommit(d.Runtime.KittGPUScopedStageV1) {
+		return false
+	}
 	if d.Runtime.KittCPUThreads < 0 || d.Runtime.KittCPUThreads > 8 ||
 		(d.Runtime.KittCPUThreads != 0 && d.Platform != "android") {
 		return false
@@ -544,6 +547,7 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 				n.device.Runtime.KittRPCAndroidCandidate = req.Runtime.KittRPCAndroidCandidate
 				n.device.Runtime.KittRPCDesktopCandidate = req.Runtime.KittRPCDesktopCandidate
 				n.device.Runtime.KittRPCVulkanCandidate = req.Runtime.KittRPCVulkanCandidate
+				n.device.Runtime.KittGPUScopedStageV1 = req.Runtime.KittGPUScopedStageV1
 				n.device.Runtime.RPCProtocolMajor = req.Runtime.RPCProtocolMajor
 				n.device.Runtime.RPCProtocolMinor = req.Runtime.RPCProtocolMinor
 				n.device.Runtime.RPCProtocolPatch = req.Runtime.RPCProtocolPatch

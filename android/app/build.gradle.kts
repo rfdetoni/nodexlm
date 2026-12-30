@@ -27,6 +27,10 @@ val kittVersion = if (kittEnabled) {
     Regex("""Version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)" """.trim()).find(kittPin)?.groupValues?.get(1)
         ?: error("Missing KITT version in kittruntime")
 } else ""
+val kittGPUScopedStageRevision = if (kittEnabled) {
+    Regex("""GPUScopedStageV1Revision\s*=\s*"([0-9a-f]{40})" """.trim()).find(kittPin)?.groupValues?.get(1)
+        ?.takeIf { it == kittSourceCommit }.orEmpty()
+} else ""
 val kittRpcMajor = if (kittEnabled) {
     Regex("""RPCMajor\s*=\s*([0-9]+)""").find(kittPin)?.groupValues?.get(1)?.toInt()
         ?: error("Missing KITT RPC major in kittruntime")
@@ -51,6 +55,7 @@ android {
     ndkVersion = "27.2.12479018"
     defaultConfig {
         buildConfigField("boolean", "KITT_ANDROID_ENABLED", kittEnabled.toString())
+        buildConfigField("String", "KITT_GPU_SCOPED_STAGE_V1", "\"$kittGPUScopedStageRevision\"")
         buildConfigField("String", "KITT_SOURCE_COMMIT", "\"$kittSourceCommit\"")
         buildConfigField("String", "KITT_VERSION", "\"$kittVersion\"")
         buildConfigField("int", "KITT_RPC_MAJOR", kittRpcMajor.toString())

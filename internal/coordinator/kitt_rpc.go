@@ -96,9 +96,16 @@ func (s *Server) kittEligibleLocked(n *nodeState) bool {
 
 func (s *Server) kittAssignedLocked(id string) bool {
 	n := s.nodes[id]
-	return s.kitt != nil && s.kitt.nodes[id] != "" && !s.fenced && !s.draining && n != nil &&
-		n.device.BuildCommit == s.buildCommit && time.Since(n.device.LastSeen) < heartbeatGrace &&
-		n.admission.Reason(n.device) == ""
+	if s.kitt == nil || s.kitt.nodes[id] == "" || s.fenced || s.draining || n == nil ||
+		n.device.BuildCommit != s.buildCommit || time.Since(n.device.LastSeen) >= heartbeatGrace ||
+		n.admission.Reason(n.device) != "" {
+		return false
+	}
+	if s.kitt.artifact(id).end > 0 && s.kitt.nodes[id] != "cpu" {
+		rev := kittruntime.GPUScopedStageRevision()
+		return rev != "" && n.device.Runtime.KittGPUScopedStageV1 == rev
+	}
+	return true
 }
 
 func (s *Server) kittSelectedLocked(id string) bool {
@@ -272,9 +279,17 @@ func (s *Server) SetKittRPCPlanned(ctx context.Context, path, kv, strategy strin
 			return "", 0, err
 		}
 		if len(p.ranges) > 0 && cpuAllowed {
+			gpuScoped := map[string]bool{}
+			if revision := kittruntime.GPUScopedStageRevision(); revision != "" && os.Getenv("NODEXLM_EXPERIMENTAL_KITT_GPU_SCOPED") == "1" {
+				for id, backend := range p.nodes {
+					if scopedGPUStageEligible(revision, s.nodes[id].device.Runtime.KittGPUScopedStageV1, backend, meta.Architecture, p.kv, meta.IsMoE, true) {
+						gpuScoped[id] = true
+					}
+				}
+			}
 			// No policy is visible while native exports or provisioning run.
 			s.mu.Unlock()
-			err = p.prepareStageArtifacts(ctx, config.DefaultDir(), path, p.ranges)
+			err = p.prepareStageArtifacts(ctx, config.DefaultDir(), path, p.ranges, gpuScoped, int(meta.BlockCount))
 			s.mu.Lock()
 			if err != nil {
 				return "", 0, err
@@ -291,6 +306,9 @@ func (s *Server) SetKittRPCPlanned(ctx context.Context, path, kv, strategy strin
 			for id := range p.nodes {
 				if !s.kittEligibleLocked(s.nodes[id]) {
 					return "", 0, errors.New("KITT Guest changed during stage export")
+				}
+				if gpuScoped[id] && s.nodes[id].device.Runtime.KittGPUScopedStageV1 != kittruntime.GPUScopedStageRevision() {
+					return "", 0, errors.New("KITT GPU stage capability changed during export")
 				}
 			}
 		}
