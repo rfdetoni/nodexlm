@@ -81,7 +81,7 @@ jobs:
           tar -czf "dist/$name" -C stage bin LICENSE.llama.cpp native-capabilities.txt CUDA-REQUIREMENTS.txt
           test "$(wc -c < "dist/$name")" -le 419430400
           python3 -c 'import hashlib,pathlib; p=next(pathlib.Path("dist").glob("*.tar.gz")); (p.parent/(p.name+".sha256")).write_text(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name+"\n")'
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with: {go-version-file: go.mod, cache: true}
       - name: CPU transport acceptance on CUDA build
         shell: bash
